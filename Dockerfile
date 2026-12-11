@@ -5,6 +5,11 @@ FROM ghcr.io/astral-sh/uv:0.13.13 AS uv
 
 FROM python:3.15-alpine
 
+# Release version (CalVer YYYY.M.N), passed in by the release workflow.
+ARG VERSION=dev
+LABEL org.opencontainers.image.version="${VERSION}"
+ENV APP_VERSION=${VERSION}
+
 # tzdata makes time zones work: TZ env var (standalone) and the Home
 # Assistant time zone (fetched from the Supervisor at startup).
 # su-exec lets the entrypoint drop root after fixing volume ownership.

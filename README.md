@@ -6,8 +6,8 @@
 </picture>
 
 [![CI](https://github.com/steiner-dominik/tesla-invoices/actions/workflows/ci.yml/badge.svg)](https://github.com/steiner-dominik/tesla-invoices/actions/workflows/ci.yml)
-[![Docker](https://github.com/steiner-dominik/tesla-invoices/actions/workflows/docker.yml/badge.svg)](https://github.com/steiner-dominik/tesla-invoices/actions/workflows/docker.yml)
 [![Latest release](https://img.shields.io/github/v/release/steiner-dominik/tesla-invoices)](https://github.com/steiner-dominik/tesla-invoices/releases)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/steiner-dominik/tesla-invoices/badge)](https://scorecard.dev/viewer/?uri=github.com/steiner-dominik/tesla-invoices)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Container](https://img.shields.io/badge/ghcr.io-container-blue)](https://github.com/steiner-dominik/tesla-invoices/pkgs/container/tesla-invoices)
 
@@ -195,13 +195,13 @@ The dashboard is a thin client over a small REST API you can use directly:
 
 ## 🏷️ Versioning & releases
 
-Releases use **calendar versioning**: `YYYY.MM.DD.N`, e.g. `2026.07.18.1` —
-the date the release was published plus a counter for multiple releases on
-the same day. Publishing a GitHub release with that tag builds and pushes the
-matching multi-arch image tag to GHCR (see
-[docker.yml](.github/workflows/docker.yml)); the
-[Home Assistant app](https://github.com/steiner-dominik/home-assistant-apps)
-pins exactly that tag.
+Releases use **calendar versioning** `YYYY.M.N`, e.g. `2026.12.0`: year, month and a
+counter within the month. **Actions → Release → Run workflow** cuts the next version
+from `main` (publishing a release in the GitHub UI works too); the tests run against the
+tag, then the multi-arch image is pushed to GHCR as `<version>`, `<year>.<month>` and
+`latest`, with SBOM and build provenance (see [release.yml](.github/workflows/release.yml)).
+The [Home Assistant app](https://github.com/steiner-dominik/home-assistant-apps)
+pins exactly that tag. Releases before December 2026 used `YYYY.MM.DD.N`. Changes are listed in the [changelog](CHANGELOG.md) and the GitHub release notes.
 
 ## 🔒 Security
 

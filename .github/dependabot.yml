@@ -1,31 +1,34 @@
-# Automated dependency updates: Dependabot opens a pull request whenever a
-# newer version of a dependency is available; CI (tests + a full multi-arch
-# image build) runs on every one of them before anything is merged.
-#
-# Security updates bypass the schedule and the cooldown: they are opened as
-# soon as an advisory is published (Settings → Code security → Dependabot
-# security updates).
+# Dependabot: weekly, minor/patch grouped, majors separate, cooldown so brand-new
+# releases wait a few days. Security updates bypass schedule and cooldown.
+# Patch/minor updates merge automatically once CI is green (PR workflow);
+# majors and language runtime images (python/node/golang) wait for review.
 version: 2
 updates:
-  # Python packages: pyproject.toml + uv.lock (the image installs from uv.lock)
   - package-ecosystem: uv
     directory: /
     schedule:
       interval: weekly
       day: monday
-    # Wait a few days before proposing a fresh release: brand-new versions
-    # are where both regressions and supply-chain compromises surface first.
     cooldown:
       default-days: 5
       semver-major-days: 14
-    # Minor/patch bumps arrive as one PR; majors stay separate for review.
     groups:
       python-minor-patch:
         update-types: [minor, patch]
     commit-message:
       prefix: deps
 
-  # Actions are pinned to commit SHAs; Dependabot moves SHA and version comment together.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 5
+    # Not grouped: a runtime image bump must stay its own PR (no auto-merge).
+    commit-message:
+      prefix: docker
+
   - package-ecosystem: github-actions
     directory: /
     schedule:
@@ -38,14 +41,3 @@ updates:
         patterns: ["*"]
     commit-message:
       prefix: ci
-
-  # Base images in the Dockerfile (python:*-alpine, the uv build stage)
-  - package-ecosystem: docker
-    directory: /
-    schedule:
-      interval: weekly
-      day: monday
-    cooldown:
-      default-days: 5
-    commit-message:
-      prefix: docker

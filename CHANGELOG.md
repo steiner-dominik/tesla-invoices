@@ -1,4 +1,14 @@
 <!-- https://developers.home-assistant.io/docs/apps/presentation#keeping-a-changelog -->
+## Unreleased
+
+- Versioning switches to CalVer **`YYYY.M.N`** like Home Assistant (e.g.
+  `2026.12.12`; the counter starts above the `2026.12.11` day used before so
+  the version still sorts higher). Releases are cut with **Actions → Release**.
+- Python 3.15 also for development and CI (`requires-python`, `.python-version`).
+- CI: shared workflows (gitleaks, Conventional-Commit PR titles, Dependabot
+  auto-merge for patch/minor), OpenSSF Scorecard, release images with a
+  build-provenance attestation.
+
 ## 2026.11.26.1
 
 - **Several Tesla accounts in one instance** (contributed by Pedro Melo):

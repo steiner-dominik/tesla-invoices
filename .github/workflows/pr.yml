@@ -1,0 +1,17 @@
+name: PR
+
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  title:
+    uses: steiner-dominik/.github/.github/workflows/pr-title.yml@000b4ee656325aacd1f6f6e845102c13ccbd5d21 # 2026.12.1
+    permissions:
+      pull-requests: write
+  dependabot:
+    uses: steiner-dominik/.github/.github/workflows/dependabot-auto-merge.yml@000b4ee656325aacd1f6f6e845102c13ccbd5d21 # 2026.12.1
+    permissions:
+      contents: write
+      pull-requests: write
