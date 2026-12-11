@@ -55,4 +55,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
 
   secrets:
-    uses: steiner-dominik/.github/.github/workflows/secrets.yml@000b4ee656325aacd1f6f6e845102c13ccbd5d21 # 2026.12.1
+    uses: steiner-dominik/.github/.github/workflows/secrets.yml@21f277d784a46911e89c6a29bc48afd5b136fe33 # 2026.12.2
+    permissions:
+      contents: read
+      pull-requests: read
