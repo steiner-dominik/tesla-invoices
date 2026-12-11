@@ -1,13 +1,12 @@
 name: Release
 
 # Actions → Release → Run workflow cuts the next CalVer release (YYYY.M.N) from
-# main; publishing a release in the GitHub UI works too. With a version given,
+# main as a draft, attaches images and assets, and publishes it as the last step
+# (releases are immutable once published). With a version given,
 # an existing tag is rebuilt. The Home Assistant app (home-assistant-apps) pins
 # exactly the version tag, so publish here before bumping it there.
 # The tests run against the tag before anything is published.
 on:
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       version:
@@ -19,7 +18,7 @@ permissions:
 
 jobs:
   version:
-    uses: steiner-dominik/.github/.github/workflows/calver.yml@21f277d784a46911e89c6a29bc48afd5b136fe33 # 2026.12.2
+    uses: steiner-dominik/.github/.github/workflows/calver.yml@a2918e26b78732026d1a5cec54011832eb8c541a # 2026.12.3
     permissions:
       contents: write
     with:
@@ -40,7 +39,7 @@ jobs:
 
   publish:
     needs: [version, test]
-    uses: steiner-dominik/.github/.github/workflows/docker-release.yml@21f277d784a46911e89c6a29bc48afd5b136fe33 # 2026.12.2
+    uses: steiner-dominik/.github/.github/workflows/docker-release.yml@a2918e26b78732026d1a5cec54011832eb8c541a # 2026.12.3
     permissions:
       contents: read
       packages: write
@@ -55,6 +54,7 @@ jobs:
   # as the Dockerfile exports it (see README "Dependencies, SBOM & continuity").
   sbom:
     needs: [version, test]
+    if: needs.version.outputs.draft == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -70,3 +70,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.version.outputs.version }}
         run: gh release upload "$VERSION" sbom.cdx.json --clobber
+
+  # Publishes the draft once every image and asset is attached; after this the
+  # release (tag and assets) is immutable.
+  finalize:
+    needs: [version, test, publish, sbom]
+    if: needs.version.outputs.draft == 'true'
+    uses: steiner-dominik/.github/.github/workflows/finalize-release.yml@a2918e26b78732026d1a5cec54011832eb8c541a # 2026.12.3
+    permissions:
+      contents: write
+    with:
+      version: ${{ needs.version.outputs.version }}
