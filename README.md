@@ -197,7 +197,8 @@ The dashboard is a thin client over a small REST API you can use directly:
 
 Releases use **calendar versioning** `YYYY.M.N`, e.g. `2026.12.0`: year, month and a
 counter within the month. **Actions → Release → Run workflow** cuts the next version
-from `main` (publishing a release in the GitHub UI works too); the tests run against the
+from `main` as a draft, which is published (and from then on immutable) once all images and
+assets are attached; the tests run against the
 tag, then the multi-arch image is pushed to GHCR as `<version>`, `<year>.<month>` and
 `latest`, with SBOM and build provenance (see [release.yml](.github/workflows/release.yml)).
 The [Home Assistant app](https://github.com/steiner-dominik/home-assistant-apps)
