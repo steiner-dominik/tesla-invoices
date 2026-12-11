@@ -1,0 +1,72 @@
+name: Release
+
+# Actions → Release → Run workflow cuts the next CalVer release (YYYY.M.N) from
+# main; publishing a release in the GitHub UI works too. With a version given,
+# an existing tag is rebuilt. The Home Assistant app (home-assistant-apps) pins
+# exactly the version tag, so publish here before bumping it there.
+# The tests run against the tag before anything is published.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Existing tag to rebuild (empty = cut the next release from main)"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    uses: steiner-dominik/.github/.github/workflows/calver.yml@21f277d784a46911e89c6a29bc48afd5b136fe33 # 2026.12.2
+    permissions:
+      contents: write
+    with:
+      version: ${{ inputs.version }}
+
+  test:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.version }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      # --locked fails if uv.lock is out of sync with pyproject.toml.
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run pytest
+
+  publish:
+    needs: [version, test]
+    uses: steiner-dominik/.github/.github/workflows/docker-release.yml@21f277d784a46911e89c6a29bc48afd5b136fe33 # 2026.12.2
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    with:
+      version: ${ needs.version.outputs.version }
+      # linux/arm/v7 dropped: curl_cffi ships no musl wheel for it
+      platforms: linux/amd64,linux/arm64
+
+  # A human-usable CycloneDX SBOM as a release asset, generated from uv.lock exactly
+  # as the Dockerfile exports it (see README "Dependencies, SBOM & continuity").
+  sbom:
+    needs: [version, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.version }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: |
+          uv export --frozen --no-dev --no-emit-project --output-file requirements.txt
+          uvx --from cyclonedx-bom cyclonedx-py requirements requirements.txt --of JSON -o sbom.cdx.json
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: gh release upload "$VERSION" sbom.cdx.json --clobber

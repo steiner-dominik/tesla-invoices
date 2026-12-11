@@ -1,0 +1,12 @@
+# Categories for GitHub's generated release notes. Labels are set from the
+# Conventional-Commit PR title (pr-title workflow) and by Dependabot.
+changelog:
+  categories:
+    - title: ✨ Features
+      labels: [feat, enhancement]
+    - title: 🐛 Fixes
+      labels: [fix, bug]
+    - title: 📦 Dependencies
+      labels: [dependencies]
+    - title: 🧹 Other
+      labels: ["*"]

@@ -11,3 +11,7 @@ invoices
 docker.env
 tests
 docs
+
+.env
+.env.*
+.claude

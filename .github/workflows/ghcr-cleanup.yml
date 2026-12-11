@@ -1,0 +1,20 @@
+name: GHCR cleanup
+
+# Monthly: removes untagged / ghost / partial image versions of this repo's GHCR
+# package. Runs as a dry run (log only) until DRY_RUN is switched to false.
+on:
+  schedule:
+    - cron: "17 3 1 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cleanup:
+    uses: steiner-dominik/.github/.github/workflows/ghcr-cleanup.yml@21f277d784a46911e89c6a29bc48afd5b136fe33 # 2026.12.2
+    permissions:
+      packages: write
+    with:
+      package: tesla-invoices
+      dry-run: true
