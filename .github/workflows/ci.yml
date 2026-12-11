@@ -59,3 +59,13 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+
+  # Dependabot patch/minor updates merge only after every CI job above passed
+  # (works without branch rulesets, which private repos on GitHub Free lack).
+  dependabot:
+    needs: [test, build, secrets]
+    if: github.event_name == 'pull_request'
+    uses: steiner-dominik/.github/.github/workflows/dependabot-auto-merge.yml@21f277d784a46911e89c6a29bc48afd5b136fe33 # 2026.12.2
+    permissions:
+      contents: write
+      pull-requests: write

@@ -10,8 +10,3 @@ jobs:
     uses: steiner-dominik/.github/.github/workflows/pr-title.yml@21f277d784a46911e89c6a29bc48afd5b136fe33 # 2026.12.2
     permissions:
       pull-requests: write
-  dependabot:
-    uses: steiner-dominik/.github/.github/workflows/dependabot-auto-merge.yml@21f277d784a46911e89c6a29bc48afd5b136fe33 # 2026.12.2
-    permissions:
-      contents: write
-      pull-requests: write
