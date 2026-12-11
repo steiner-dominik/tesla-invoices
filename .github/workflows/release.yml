@@ -47,7 +47,7 @@ jobs:
       id-token: write
       attestations: write
     with:
-      version: ${ needs.version.outputs.version }
+      version: ${{ needs.version.outputs.version }}
       # linux/arm/v7 dropped: curl_cffi ships no musl wheel for it
       platforms: linux/amd64,linux/arm64
 
