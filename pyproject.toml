@@ -11,10 +11,10 @@ dependencies = [
     "requests==2.34.2",
     "urllib3==2.8.0",
     # Auth only: Tesla rejects tokens refreshed with a non-browser TLS fingerprint
-    "curl_cffi==0.17.0",
-    "fastapi==0.165.2",
-    "uvicorn==0.55.0",
-    "pypdf==7.3.0",
+    "curl_cffi==0.17.1",
+    "fastapi==0.166.0",
+    "uvicorn==0.56.0",
+    "pypdf==7.3.1",
 ]
 
 [dependency-groups]
