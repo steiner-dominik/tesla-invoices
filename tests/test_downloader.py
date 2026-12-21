@@ -142,10 +142,11 @@ class TestDownloadInvoices:
         assert meta["currency"] == "EUR"
         assert meta["site_name"] == "Example City, Germany"
 
-    def test_sessions_from_other_vehicles_are_ignored(self, tmp_path):
-        # Defense against the GraphQL endpoint returning account-wide history
-        # despite the vin filter: another vehicle's session must neither be
-        # downloaded nor saved under this VIN's file name.
+    def test_sessions_from_other_vehicles_are_saved_under_their_own_vin(self, tmp_path):
+        # The GraphQL endpoint may return account-wide history despite the vin
+        # filter: another vehicle's session must never be saved under this
+        # VIN's file name. A car missing from the vehicle list (sold) is saved
+        # once, by the account-wide pass.
         config = make_config(tmp_path, enable_subscription_invoice=False)
 
         def session(vin, day, content_id, filename):
@@ -167,13 +168,15 @@ class TestDownloadInvoices:
                 ]
 
             def get_charging_invoice(self, invoice_id, vin):
-                assert invoice_id == "own", "another vehicle's invoice must not be downloaded"
+                assert (invoice_id, vin) in {("own", "VIN123"), ("foreign", "OTHERVIN")}
                 return b"%PDF-1.4"
 
         InvoiceDownloader(config, DummyClient()).download_invoices()
 
         assert (config.invoice_path / "tesla_charging_invoice_VIN123_2024-02-21_US_own.pdf").exists()
-        assert not list(config.invoice_path.glob("*foreign*"))
+        assert [p.name for p in config.invoice_path.glob("*foreign.pdf")] == [
+            "tesla_charging_invoice_OTHERVIN_2024-02-20_US_foreign.pdf"
+        ]
 
     def test_extracts_sessions_from_raw_graphql_payload(self):
         payload = {

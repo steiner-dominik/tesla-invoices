@@ -2,11 +2,13 @@ import base64
 import json
 import logging
 import os
+import re
 import ssl
 import tempfile
 import threading
 import time
 from contextlib import suppress
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -18,10 +20,17 @@ from urllib3.util.retry import Retry
 from app.accounts import Account
 from app.auth import REDIRECT_URI
 from app.config import Config
+from app.privacy import redact_vin
 
 logger = logging.getLogger(__name__)
 
 TOKEN_EXPIRATION_THRESHOLD = 7200  # 2 hours
+# After a failed renewal the old access token is used for as long as it is
+# valid; how long to wait before asking Tesla again.
+RENEWAL_RETRY_DELAY = 300
+# At most one renewal forced by a 401/403 in this many seconds: with several
+# blocked invoices, every one of them would otherwise renew the token.
+FORCED_RENEWAL_INTERVAL = 600
 MAX_RETRIES = 3
 # (connect, read) timeouts; PDF downloads can be slow on flaky links
 REQUEST_TIMEOUT = (10, 90)
@@ -185,8 +194,22 @@ def dig(obj: Any, *keys: str) -> Any:
     return obj
 
 
+def describe_request_error(error: Exception) -> str:
+    """An error text without the URL's query string and the full VIN in it:
+    it ends up in the log and in the dashboard's banner."""
+    response = getattr(error, "response", None)
+    if isinstance(error, requests.exceptions.HTTPError) and response is not None:
+        url = (response.url or "").partition("?")[0]
+        return f"HTTP {response.status_code} {response.reason or ''}".rstrip() + (f" from {url}" if url else "")
+    return redact_vin(re.sub(r"\?[^\s'\")]*", "", str(error)))
+
+
 class TeslaAuthError(Exception):
     pass
+
+
+class TeslaLoginRejected(TeslaAuthError):
+    """Only signing in again helps, unlike with an outage."""
 
 
 class TeslaAPIError(Exception):
@@ -235,6 +258,11 @@ class TokenManager:
         # RLock because refresh_access_token_if_needed calls the other
         # locked methods.
         self._lock = threading.RLock()
+        self._renewal_blocked_until = 0.0
+        self._last_forced_renewal: float | None = None
+        # mtime of the refresh token file as this process last saw it, to
+        # notice a file the user replaced by hand.
+        self._refresh_file_mtime: int | None = None
 
     @staticmethod
     def jwt_decode(token: str) -> dict[str, Any]:
@@ -264,6 +292,8 @@ class TokenManager:
         try:
             with os.fdopen(fd, "w") as tmp:
                 tmp.write(token)
+                tmp.flush()
+                os.fsync(tmp.fileno())
             os.replace(tmp_name, path)
         except BaseException:
             with suppress(OSError):
@@ -308,20 +338,27 @@ class TokenManager:
 
     def has_token(self) -> bool:
         """Read-only check for whether any usable token is configured, for the
-        UI's setup state. Unlike load_tokens() it never raises or persists."""
+        UI's setup state. Unlike load_tokens() it never raises or persists.
+        Text that is not a Tesla token does not count: load_tokens() would
+        refuse it, so showing "Connected" would be wrong."""
         pairs = (
             (self.account.refresh_token_path, self.account.env_refresh_token),
             (self.account.access_token_path, self.account.env_access_token),
         )
         for path, env_token in pairs:
-            if env_token.strip():
+            if self.jwt_decode(env_token.strip()):
                 return True
             try:
-                if path.exists() and path.read_text().strip():
+                if path.exists() and self._usable(path, path.read_text().strip()):
                     return True
             except OSError:
                 pass
         return False
+
+    def _usable(self, path: Path, token: str) -> bool:
+        # A token Tesla accepted in this process counts whatever it looks like
+        accepted = {self.access_token, self.refresh_token} - {""}
+        return bool(token) and (token in accepted or bool(self.jwt_decode(token)))
 
     def user_id(self) -> str:
         """The Tesla user id (``sub``) the configured tokens belong to, or ""
@@ -350,6 +387,7 @@ class TokenManager:
         # expires. At least one of the two must be present.
         with self._lock:
             previous_access_token = self.access_token
+            self._refresh_file_mtime = self._refresh_mtime()
             self.access_token = self._determine_best_token("access", required=False)
             self.refresh_token = self._determine_best_token("refresh", required=False)
             if self.access_token != previous_access_token:
@@ -361,12 +399,25 @@ class TokenManager:
                     "or an access token if you prefer a short-lived credential."
                 )
 
+    def _refresh_mtime(self) -> int | None:
+        try:
+            return self.account.refresh_token_path.stat().st_mtime_ns
+        except OSError:
+            return None
+
     def refresh_access_token_if_needed(self) -> None:
         with self._lock:
             # In HA mode the user can paste new tokens into the app options at
             # any time, so re-evaluate file vs. options before every cycle.
-            if self.config.homeassistant or not self.access_token:
+            # Standalone, the user can replace the mounted token file.
+            replaced = self._refresh_file_mtime is not None and self._refresh_mtime() != self._refresh_file_mtime
+            if self.config.homeassistant or not self.access_token or replaced:
+                previous_refresh_token = self.refresh_token
                 self.load_tokens()
+                if replaced and self.refresh_token and self.refresh_token != previous_refresh_token:
+                    logger.info("The refresh token file was replaced; renewing the access token from it")
+                    self.access_token = ""
+                    self._renewal_blocked_until = 0.0
 
             # A missing/undecodable access token simply counts as expired (exp 0)
             # and is bootstrapped from the refresh token below.
@@ -377,9 +428,21 @@ class TokenManager:
                 return
 
             if self.refresh_token:
-                self.refresh_access_token()
+                if remaining > 0 and time.monotonic() < self._renewal_blocked_until:
+                    return
+                try:
+                    self.refresh_access_token()
+                except TeslaAuthError as e:
+                    if remaining <= 0:
+                        raise
+                    # Renewed well ahead of its expiry, so one failure (e.g.
+                    # an outage of auth.tesla.com) is no reason to stop.
+                    self._renewal_blocked_until = time.monotonic() + RENEWAL_RETRY_DELAY
+                    logger.warning(
+                        f"{e} — continuing with the current token, valid for another {int(remaining / 60)} minutes"
+                    )
             elif remaining <= 0:
-                raise TeslaAuthError(
+                raise TeslaLoginRejected(
                     "The Tesla access token has expired and no refresh token is configured. "
                     "Provide a fresh access token, or configure a refresh token "
                     "so tokens can be renewed automatically."
@@ -408,7 +471,11 @@ class TokenManager:
         """
         result = curl_requests.post(AUTH_URL, json=payload, impersonate="chrome", timeout=30)
         result.raise_for_status()
-        return result.json()
+        try:
+            data = result.json()
+        except ValueError as e:
+            raise TeslaAuthError("Tesla's login server sent an unreadable answer") from e
+        return data if isinstance(data, dict) else {}
 
     def exchange_authorization_code(self, code: str, verifier: str) -> None:
         """Complete an interactive login: swap the authorization code (from the
@@ -482,18 +549,41 @@ class TokenManager:
             try:
                 data = self._auth_post(payload)
             except curl_requests.exceptions.RequestException as e:
+                status = getattr(getattr(e, "response", None), "status_code", None)
+                if status in (400, 401):  # invalid_grant: revoked or replaced
+                    raise TeslaLoginRejected(f"Tesla no longer accepts the stored login (HTTP {status})") from e
                 raise TeslaAuthError(f"Renewing the Tesla access token failed: {e}") from e
 
-            self.access_token = data["access_token"]
-            self._persist_token(self.account.access_token_path, self.access_token)
-            # Tesla may rotate the refresh token; losing the new one would
-            # permanently break auth once the old one is invalidated.
+            access_token = data.get("access_token")
             new_refresh_token = data.get("refresh_token")
+            # Tesla may rotate the refresh token; losing the new one would
+            # permanently break auth once the old one is invalidated. So it is
+            # stored first, whatever else goes wrong.
             if new_refresh_token and new_refresh_token != self.refresh_token:
                 self.refresh_token = new_refresh_token
                 self._persist_token(self.account.refresh_token_path, new_refresh_token)
+                self._refresh_file_mtime = self._refresh_mtime()
                 logger.info("Tesla issued a new refresh token; stored it for future syncs")
+            if not access_token:
+                raise TeslaAuthError("Renewing the Tesla access token failed: Tesla's answer contained no token")
+            self.access_token = access_token
+            self._persist_token(self.account.access_token_path, access_token)
+            self._renewal_blocked_until = 0.0
         logger.info("Tesla access token renewed")
+
+
+    def renew_rejected_token(self, rejected: str) -> bool:
+        """Tesla answered 401/403 to ``rejected``. Returns whether a retry
+        makes sense: the token was renewed, now or in the meantime."""
+        with self._lock:
+            if self.access_token and self.access_token != rejected:
+                return True
+            now = time.monotonic()
+            if self._last_forced_renewal is not None and now - self._last_forced_renewal < FORCED_RENEWAL_INTERVAL:
+                return False
+            self._last_forced_renewal = now
+            self.refresh_access_token()
+            return True
 
 
 class TeslaAPIClient:
@@ -532,8 +622,9 @@ class TeslaAPIClient:
         last_error: Exception | None = None
         for attempt in range(MAX_RETRIES):
             # Rebuilt every attempt: a forced refresh below replaces the token.
+            token = self.token_manager.current_access_token()
             headers = {
-                "Authorization": f"Bearer {self.token_manager.current_access_token()}",
+                "Authorization": f"Bearer {token}",
                 **(extra_headers or {}),
             }
             try:
@@ -548,7 +639,8 @@ class TeslaAPIClient:
                 # -mitigation episodes, fresh ones. Drop the connection pool
                 # so the retry starts from a clean handshake.
                 logger.warning(
-                    f"Connection to Tesla was interrupted, retrying (attempt {attempt + 1} of {MAX_RETRIES}): {e}"
+                    f"Connection to Tesla was interrupted, retrying (attempt {attempt + 1} of {MAX_RETRIES}): "
+                    f"{describe_request_error(e)}"
                 )
                 last_error = e
                 self.sess.close()
@@ -561,17 +653,18 @@ class TeslaAPIClient:
                 # recovers instead of trusting the token until it expires.
                 if status in (401, 403) and not auth_retried:
                     auth_retried = True
-                    logger.warning(
-                        f"Tesla rejected the request (HTTP {status} from {url}); "
-                        "renewing the access token and retrying"
-                    )
-                    self.token_manager.refresh_access_token()
-                    continue
-                raise TeslaAPIError(f"Request failed: {e}") from e
+                    if self.token_manager.renew_rejected_token(token):
+                        logger.warning(
+                            f"Tesla rejected the request (HTTP {status} from {url}); "
+                            "retrying with a renewed access token"
+                        )
+                        continue
+                raise TeslaAPIError(f"Request failed: {describe_request_error(e)}") from e
             except requests.exceptions.RequestException as e:
-                raise TeslaAPIError(f"Request failed: {e}") from e
+                raise TeslaAPIError(f"Request failed: {describe_request_error(e)}") from e
         else:
-            raise TeslaAPIError(f"Giving up after {MAX_RETRIES} tries, last error: {last_error}")
+            reason = describe_request_error(last_error) if last_error else "unknown"
+            raise TeslaAPIError(f"Giving up after {MAX_RETRIES} tries, last error: {reason}")
 
         content_type = result.headers.get("Content-Type", "")
         if "application/json" in content_type:
@@ -593,11 +686,23 @@ class TeslaAPIClient:
                 vehicles[product["vin"]] = product
         return vehicles
 
-    def get_charging_history(self, vin: str | None) -> list[dict[str, Any]]:
+    @staticmethod
+    def _starts_before(session: Any, limit: datetime) -> bool:
+        try:
+            started = datetime.fromisoformat(session["chargeStartDateTime"])
+        except (KeyError, TypeError, ValueError):
+            return False
+        return started.astimezone() < limit.astimezone()
+
+    def get_charging_history(self, vin: str | None, since: datetime | None = None) -> list[dict[str, Any]]:
         """Fetch all charging history sessions for a VIN, following pagination.
         ``vin=None`` fetches the account-wide history, which is the only place
         sessions on other networks (e.g. IONITY, billed by Tesla) appear:
         they carry no VIN.
+
+        ``since`` stops the pagination once a page reaches sessions that
+        started before it (the history is sorted newest first), so a routine
+        sync does not download years of sessions every time.
 
         Tesla replaced the REST charging history endpoint with a paginated
         GraphQL API (observed 2026-07). Intentionally changed; the old endpoint
@@ -657,7 +762,9 @@ class TeslaAPIClient:
 
             history = dig(response, "data", "me", "charging", "historyV2")
             if not isinstance(history, dict):
-                history = {}
+                # Not the same as "no invoices": Tesla changed its API before,
+                # and a sync that finds nothing must not look successful then.
+                raise TeslaAPIError("Tesla's charging history has an unexpected format (historyV2 is missing)")
             page_data = history.get("data") or []
             sessions.extend(page_data)
             logger.debug(
@@ -669,6 +776,8 @@ class TeslaAPIClient:
             )
 
             if not history.get("hasMoreData") or not page_data:
+                break
+            if since is not None and self._starts_before(page_data[-1], since):
                 break
             page += 1
             if page > CHARGING_HISTORY_MAX_PAGES:

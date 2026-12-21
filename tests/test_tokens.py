@@ -136,12 +136,16 @@ class TestDetermineBestToken:
     def test_has_token_reflects_files_and_env(self, tmp_path):
         assert TokenManager(make_config(tmp_path)).has_token() is False
 
-        env_config = make_config(tmp_path, env_refresh_token="rt")
+        env_config = make_config(tmp_path, env_refresh_token=make_jwt({"iat": 1}))
         assert TokenManager(env_config).has_token() is True
 
         file_config = make_config(tmp_path)
-        file_config.refresh_token_path.write_text("stored-token")
+        file_config.refresh_token_path.write_text(make_jwt({"iat": 1}))
         assert TokenManager(file_config).has_token() is True
+
+        # Neither does text that is not a Tesla token: no sync could use it
+        file_config.refresh_token_path.write_text("garbage")
+        assert TokenManager(file_config).has_token() is False
 
         # An empty token file does not count as configured
         empty_config = make_config(tmp_path / "empty")

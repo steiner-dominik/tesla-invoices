@@ -44,15 +44,26 @@ Runs anywhere Docker runs — or as a
 
 - **Automatic downloads** — checks for new invoices on a configurable interval and keeps
   the full history in sync (nothing is missed at month boundaries).
-- **Analytics dashboard** — totals, monthly kWh/cost charts, per-session price per kWh,
+- **Analytics dashboard** — totals, monthly kWh/cost charts, a comparison with the year
+  before, cost per location, average price per kWh, heatmaps of when you charge, and
   filtering, search, and sorting across your whole fleet.
-- **Built-in PDF viewer** — view any invoice right in the dashboard, no extra login.
-- **CSV export** — one click gets you a spreadsheet-ready export of all invoice data.
+- **Home Assistant sensors** — cost and energy of this month, last sync and login state
+  (Home Assistant app only).
+- **Built-in PDF viewer** — view any invoice right in the dashboard, next to its figures,
+  Tesla's individual fees and who it was emailed to.
+- **Select and send** — pick single invoices or whole months, then email them together or
+  download them as ZIP or CSV.
+- **CSV and ZIP export** — one click exports what the filters currently show, e.g. one
+  car and one year. The CSV opens correctly in Excel, German Excel included.
 - **Knows invoices from internal documents** — in Portugal Tesla adds an internal
   document to every charging session; it is labelled, not emailed automatically, and the
   session is counted only once.
 - **Email export** — optionally sends every new invoice as an email attachment, exactly
   once; individual invoices can also be mailed on demand to any recipient.
+- **Tells you when it stops working** — if the Tesla login expires or syncing keeps
+  failing, you get a Home Assistant notification or (standalone, optional) an email.
+- **Knows former cars** — sessions of a car that is no longer in your account (sold,
+  lease returned) are downloaded too, as far as Tesla still lists them.
 - **Multi-currency aware** — costs are grouped per currency (never blindly converted),
   with credit notes correctly reducing your totals.
 - **English & German** — the dashboard follows the Home Assistant language (or the
@@ -89,13 +100,22 @@ history afterwards, click **“Sync all history”** on the Maintenance tab.
 
 That's the whole setup. Everything else — email export, polling interval,
 preferred currency, a login for the web UI — is optional (see
-[Configuration](#️-configuration)); with `docker compose` add an
-`env_file` for those. A ready-made [docker-compose.yml](docker-compose.yml)
-is included:
+[Configuration](#️-configuration)).
+
+### With Docker Compose
+
+Download [docker-compose.yml](docker-compose.yml) into an empty folder and start it:
 
 ```bash
 docker compose up -d
 ```
+
+To change settings, download [example.env](example.env) into the same folder, save it as
+`.env`, edit it and run `docker compose up -d` again. The compose file names its project
+`tesla-invoices`, so it gets its own network whatever the folder is called.
+
+> 🔄 **Coming from `docker.env`?** Rename it to `.env` when you switch to the new compose
+> file. Otherwise its settings, a web UI login included, are no longer used.
 
 > 💡 **Prefer to bring your own token?** You still can: mount
 > `secrets/refresh_token.txt` or set `REFRESH_TOKEN` (or a short-lived
@@ -104,7 +124,8 @@ docker compose up -d
 
 > ⚠️ The web UI has **no authentication by default** — only expose port 9000 on
 > a trusted network, set `BASIC_AUTH_USER`/`BASIC_AUTH_PASS` to require a
-> login, or put it behind your reverse proxy's auth.
+> login, or put it behind your reverse proxy's auth. If you open it under a domain of your
+> own without such a login, set `ALLOWED_HOSTS` (see [Security](#-security)).
 
 ## 🏠 Home Assistant app
 
@@ -118,7 +139,7 @@ features, same dashboard, zero extra configuration files.
 
 ## ⚙️ Configuration
 
-All settings are environment variables (see [docker.env.example](docker.env.example)):
+All settings are environment variables (see [example.env](example.env)):
 
 **Everything here is optional** — the app starts with no configuration and you
 sign in from the dashboard.
@@ -128,16 +149,20 @@ sign in from the dashboard.
 | `REFRESH_TOKEN` | – | Optional Tesla refresh token (or mount `secrets/refresh_token.txt`); usually not needed — sign in from the dashboard instead |
 | `ACCESS_TOKEN` | – | Optional; obtained automatically from the refresh token if omitted (see note below) |
 | `TZ` | UTC | Time zone for timestamps and month boundaries, e.g. `Europe/Vienna` |
-| `POLLING_INTERVAL` | `15` | Minutes between checks for new invoices |
-| `ENABLE_CHARGING_INVOICE` | `True` | Download charging (Supercharging) invoices; disable to only fetch subscription invoices |
-| `ENABLE_SUBSCRIPTION_INVOICE` | `True` | Also download subscription (e.g. Premium Connectivity) invoices. Disabling **both** types is allowed and pauses all downloads — syncs then only verify the Tesla connection, and the dashboard shows a banner |
+| `POLLING_INTERVAL` | `60` | Minutes between checks for new invoices. Tesla issues them hours after charging, so more often gains nothing |
+| `ENABLE_CHARGING_INVOICE` | `true` | Download charging (Supercharging) invoices; disable to only fetch subscription invoices |
+| `ENABLE_SUBSCRIPTION_INVOICE` | `true` | Also download subscription (e.g. Premium Connectivity) invoices. Disabling **both** types is allowed and pauses all downloads — syncs then only verify the Tesla connection, and the dashboard shows a banner |
 | `DEFAULT_CURRENCY` | auto | Preferred dashboard currency (e.g. `EUR`); auto-detected when empty |
 | `LANGUAGE` | browser | Default dashboard language (`en`, `de`); the EN/DE toggle in the dashboard overrides it per user |
-| `ENABLE_EMAIL_EXPORT` | `False` | Email every new invoice, exactly once |
+| `ENABLE_EMAIL_EXPORT` | `false` | Email every new invoice, exactly once |
 | `EMAIL_FROM` / `EMAIL_TO` | – | Sender / recipient for the email export |
-| `EMAIL_SERVER` / `EMAIL_SERVER_PORT` | – / `587` | SMTP server; port 587 = STARTTLS, 465 = implicit TLS |
+| `EMAIL_SERVER` / `EMAIL_SERVER_PORT` | – / `587` | SMTP server and port. **Maintenance → Send test email** checks the settings |
+| `EMAIL_SECURITY` | `auto` | `auto` (TLS on port 465, otherwise STARTTLS), `starttls`, `tls`, or `none` for a relay in your own network without encryption |
+| `ALERT_EMAIL_TO` | – | Send a message here when syncing stops working (standalone; Home Assistant shows a notification) |
 | `EMAIL_USER` / `EMAIL_PASS` | – | SMTP credentials (leave empty for no login) |
-| `BASIC_AUTH_USER` / `BASIC_AUTH_PASS` | – | Optional web UI / API login (HTTP Basic Auth); set both or neither. `/health` stays open for the container healthcheck |
+| `BASIC_AUTH_USER` / `BASIC_AUTH_PASS` | – | Optional web UI / API login (HTTP Basic Auth); set both or neither. `/health` stays open for the container healthcheck. Ten wrong passwords lock an address out for a minute |
+| `ALLOWED_HOSTS` | – | Domains the web UI may be opened under, comma-separated (`*.example.org` works, `*` allows all). Only needed without a login; IP addresses and local names always work |
+| `PUID` / `PGID` | – | User and group id that own the files in the mounted folders, e.g. your own on a NAS |
 | `PORT` | `9000` | Web UI port |
 | `INVOICE_PATH` | `/opt/tesla-invoices/invoices` | Where PDFs and metadata are stored |
 | `ACCESS_TOKEN_PATH` / `REFRESH_TOKEN_PATH` | `/opt/tesla-invoices/secrets/…` | Token file locations |
@@ -165,15 +190,21 @@ The dashboard is a thin client over a small REST API you can use directly:
 
 | Endpoint | Description |
 | -------- | ----------- |
-| `POST /api/sync?month=all\|cur\|prev\|YYYY-MM&skip_email=true` | Trigger a sync for a month range; `skip_email` marks new invoices as skipped instead of emailing each one |
+| `POST /api/sync?month=all\|recent\|cur\|prev\|YYYY-MM&skip_email=true` | Trigger a sync for a month range (`recent`: this and last month, like a scheduled sync); `skip_email` marks new invoices as skipped instead of emailing each one |
+| `GET /api/sync` | Sync status and progress only |
 | `GET /api/analytics` | All invoice metadata + summary + sync status |
-| `GET /api/export.csv` | CSV export of all invoices (requires the `X-Requested-With` header, see below) |
+| `GET /api/export.csv?style=plain\|excel\|excel-comma` | CSV export of all invoices (requires the `X-Requested-With` header, see below). `excel-comma` is for systems with a decimal comma |
 | `GET /api/export.zip` | All invoice PDFs bundled into one ZIP (requires the `X-Requested-With` header, see below) |
+| `POST /api/export.csv`, `POST /api/export.zip` | The same for selected invoices: JSON body `{"filenames": ["…"]}` |
 | `GET /api/download/{filename}?inline=true` | Download / view an invoice PDF |
+| `POST /api/email/selection` | Email several invoices together (JSON body `{"to": "…", "filenames": ["…"]}`) |
+| `GET /api/invoices/{filename}/fees` | Tesla's individual fees of a charging invoice |
 | `POST /api/email/{filename}` | Email one invoice; JSON body `{"to": "…"}` overrides the configured recipient |
+| `POST /api/email/test` | Send a test message (JSON body `{"to": "…"}` optional) |
 | `POST /api/email/send-skipped` | Email all skipped invoices as a combined, batched export (JSON body `{"to": "…"}` optional) |
-| `GET /api/files` | List stored files with previews (Files tab) |
-| `DELETE /api/files/{filename}` | Delete one stored PDF (its metadata and raw data files are deleted too) |
+| `GET /api/files`, `GET /api/files/{filename}/preview` | List stored files; the text of one of them (Files tab) |
+| `DELETE /api/files/{filename}?block=true` | Delete one stored PDF (its metadata and raw data files are deleted too); `block` keeps later syncs from downloading it again |
+| `POST /api/files/allow-deleted` | Undo `block` for all deleted invoices |
 | `POST /api/files/rescan` | Re-extract cost/currency and document type from stored PDFs (409 while a sync runs) |
 | `POST /api/auth/login/start` | Begin an interactive Tesla login; returns the URL to open |
 | `POST /api/auth/login/complete` | Finish the login (JSON body `{"callback_url": "…"}`) and store the token |
@@ -203,7 +234,7 @@ Next to every charging PDF the app saves what Tesla's API reported about it, as
 **Files** tab and attach it to the issue. The VIN and account ids are masked in it, but it
 still contains the time, place and cost of the charging session, so look through it before
 posting it publicly. Please do not post the PDF itself: it shows your name and address.
-Raw files are written during a sync; for older invoices run **Sync all history** once.
+Raw files are written during a sync; if an older invoice has none, run **Sync all history**.
 
 ## 🏷️ Versioning & releases
 
@@ -222,7 +253,22 @@ The web UI has **no authentication by default** — only expose port 9000 on a
 trusted network, set `BASIC_AUTH_USER`/`BASIC_AUTH_PASS` to require a login,
 or put it behind your reverse proxy's auth. The Tesla tokens are stored with
 strict file permissions and never leave the container — the browser only ever
-talks to this app, not to Tesla. Every `POST`/`DELETE` request (and the two
+talks to this app, not to Tesla. Logs never contain a full VIN.
+
+Basic Auth sends the password with every request, so use HTTPS (a reverse proxy) wherever
+the connection leaves your own network. Behind a proxy, set uvicorn's
+`FORWARDED_ALLOW_IPS` to the proxy's address, or failed logins count for the proxy as a
+whole.
+
+Without a login, the web UI answers only under an IP address or a local name (`nas`,
+`tesla.local`, …). Otherwise any website could point its own domain at your local address
+and read your invoices through your browser (DNS rebinding). Add your own domains with
+`ALLOWED_HOSTS`. In Home Assistant, only the ingress proxy can connect.
+
+To report a vulnerability, use **Report a vulnerability** on the repository's Security tab
+instead of a public issue.
+
+Every `POST`/`DELETE` request (and the two
 expensive export `GET`s) must carry an `X-Requested-With` header as CSRF
 protection (see [API](#-api)).
 
@@ -247,10 +293,12 @@ Home Assistant icons) is generated from one SVG template — edit and re-run
 
 The layout is deliberately small: [app/api.py](app/api.py) (Tesla API client + auth),
 [app/downloader.py](app/downloader.py) (invoice download + PDF cost extraction),
-[app/server.py](app/server.py) (FastAPI backend), [app/emailer.py](app/emailer.py)
+[app/server.py](app/server.py) (FastAPI backend), [app/access.py](app/access.py) (who may
+connect), [app/alerts.py](app/alerts.py) (failure notifications), [app/entities.py](app/entities.py)
+(Home Assistant sensors), [app/emailer.py](app/emailer.py)
 (SMTP export), and the dependency-free dashboard in [app/static/](app/static/)
 ([index.html](app/static/index.html) markup, [css/style.css](app/static/css/style.css),
-[js/app.js](app/static/js/app.js) logic, [js/i18n.js](app/static/js/i18n.js) +
+[js/app.js](app/static/js/app.js) logic, [js/charts.js](app/static/js/charts.js) charts, [js/i18n.js](app/static/js/i18n.js) +
 [i18n/](app/static/i18n/) translations).
 
 ### 🌍 Contributing a translation
@@ -296,9 +344,11 @@ alive is in this repository — no build secrets, no external services:
    to confirm nothing broke (or simply merge the Dependabot pull requests,
    which keep coming in your fork too once you enable Dependabot there).
 3. Build and run your own image: `docker build -t tesla-invoices .` — the
-   [Dockerfile](Dockerfile) has no private inputs. Publishing a GitHub
-   release in your fork rebuilds the multi-arch image on GitHub's
-   infrastructure automatically.
+   [Dockerfile](Dockerfile) has no private inputs. **Actions → Release → Run
+   workflow** in your fork builds the multi-arch image on GitHub's
+   infrastructure. It calls the reusable workflows of
+   [steiner-dominik/.github](https://github.com/steiner-dominik/.github), so
+   fork that repository too if it is no longer available.
 4. Home Assistant users: fork
    [home-assistant-apps](https://github.com/steiner-dominik/home-assistant-apps)
    too and point `ha-tesla-invoices/config.yaml`'s `image:` key at your own

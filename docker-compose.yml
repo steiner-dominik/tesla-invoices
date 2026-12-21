@@ -1,3 +1,5 @@
+name: tesla-invoices
+
 services:
   tesla-invoices:
     image: ghcr.io/steiner-dominik/tesla-invoices:latest
@@ -6,9 +8,23 @@ services:
     container_name: tesla-invoices
     restart: unless-stopped
     ports:
-      - "9000:9000"
+      - "${PORT:-9000}:${PORT:-9000}"
+    # Optional settings: copy example.env to .env
     env_file:
-      - docker.env
+      - path: .env
+        required: false
+        format: raw
     volumes:
       - ./invoices:/opt/tesla-invoices/invoices
       - ./secrets:/opt/tesla-invoices/secrets
+    security_opt:
+      - no-new-privileges:true
+    # Only what the start script needs to hand the volumes to an unprivileged
+    # user; the app itself runs without any capability.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - SETGID
+      - SETUID

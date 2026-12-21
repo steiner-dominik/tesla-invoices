@@ -3,6 +3,9 @@ import os
 import sys
 import time
 
+from app import homeassistant
+from app.privacy import RedactingFormatter
+
 logger = logging.getLogger(__name__)
 
 SUPERVISOR_INFO_URL = "http://supervisor/info"
@@ -67,20 +70,35 @@ def _apply_home_assistant_language() -> None:
         logger.info(f"Using the Home Assistant language: {language}")
 
 
+def _port() -> int:
+    from app.config import ConfigurationError
+
+    value = os.environ.get("PORT") or "9000"
+    if not value.isdigit() or not 0 < int(value) < 65536:
+        raise ConfigurationError(f"PORT must be a port number, got {value!r}")
+    return int(value)
+
+
 def main() -> None:
-    logging.basicConfig(format="%(asctime)s %(levelname)s %(message)s", level=logging.INFO)
+    # Every line of every library goes through the redacting formatter:
+    # urllib3 logs the request URL, VIN included, whenever it retries.
+    handler = logging.StreamHandler()
+    handler.setFormatter(RedactingFormatter("%(asctime)s %(levelname)s %(message)s"))
+    logging.basicConfig(handlers=[handler], level=logging.INFO)
 
     # Before anything computes dates or logs timestamps.
     _apply_home_assistant_timezone()
     # Before app.config is imported (it reads the LANGUAGE env var).
     _apply_home_assistant_language()
+    homeassistant.adopt_token()
 
     # Imported here so configuration errors are logged cleanly after logging
     # is set up, and the process exits non-zero for the supervisor/watchdog.
     from app.config import ConfigurationError
 
     try:
-        from app.server import app
+        from app.server import app, config
+        port = _port()
     except ConfigurationError as e:
         logger.error(f"Configuration error: {e}")
         sys.exit(1)
@@ -92,7 +110,18 @@ def main() -> None:
     # access_log=False: the Supervisor watchdog and Docker HEALTHCHECK poll
     # /health constantly, which would drown the log in one line per request.
     # The app logs every meaningful event (syncs, downloads, emails) itself.
-    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "9000")), log_level="info", access_log=False)
+    # log_config=None: uvicorn's messages use the redacting handler as well.
+    # proxy_headers off in Home Assistant: access.py checks the real peer.
+    uvicorn.run(
+        app,
+        host="0.0.0.0",
+        port=port,
+        log_level="info",
+        access_log=False,
+        log_config=None,
+        server_header=False,
+        proxy_headers=not config.homeassistant,
+    )
 
 
 if __name__ == "__main__":

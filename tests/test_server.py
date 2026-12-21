@@ -26,6 +26,8 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(server.config, "access_token_path", tmp_path / "secrets" / "access_token.txt")
     server._init_accounts()
     server._sync_state["accounts"].clear()
+    server._sync_state["needs_login"] = []
+    server._pending_logins.clear()
     # No `with` block: the download loop (lifespan) must not start in tests.
     # The X-Requested-With header is what the real frontend sends on every
     # request; mutating endpoints reject requests without it (CSRF).
@@ -352,7 +354,11 @@ def test_files_listing_returns_debug_info(client):
 
     json_entry = next(entry for entry in result["files"] if entry["name"] == "a.json")
     assert json_entry["type"] == "json"
-    assert '"type": "charging"' in json_entry["preview"]
+    # Loaded one by one: with every preview, the list of years of invoices
+    # was hundreds of KB, fetched again every minute
+    assert "preview" not in json_entry
+    assert '"type": "charging"' in client.get("/api/files/a.json/preview").json()["preview"]
+    assert client.get("/api/files/missing.json/preview").status_code == 404
 
 
 def test_files_sorted_by_invoice_date_not_mtime(client):
@@ -442,7 +448,7 @@ def test_auth_login_start_returns_authorize_url(client):
 def test_auth_login_complete_exchanges_and_kicks_off_sync(client, monkeypatch):
     # Start the flow so the server holds the PKCE verifier + state
     client.post("/api/auth/login/start")
-    state = server._pending_login["state"]
+    state = next(reversed(server._pending_logins))
 
     calls = []
 
@@ -464,7 +470,7 @@ def test_auth_login_complete_exchanges_and_kicks_off_sync(client, monkeypatch):
     assert response.status_code == 200
     assert response.json() == {"status": "connected", "account": "default"}
     assert calls and calls[0][0] == "THECODE"
-    assert server._pending_login == {}  # cleared after use
+    assert server._pending_logins == {}  # cleared after use
     assert server.downloader.client.token_manager.user_id() == "user-1"
 
 
@@ -482,7 +488,7 @@ def test_auth_login_complete_rejects_state_mismatch(client, monkeypatch):
 
 
 def test_auth_login_complete_without_pending_is_409(client):
-    server._pending_login.clear()
+    server._pending_logins.clear()
     response = client.post("/api/auth/login/complete", json={
         "callback_url": "tesla://auth/callback?code=ABC&state=x",
     })
@@ -692,7 +698,7 @@ def test_login_target_validation(client):
 
 def test_browser_login_for_a_new_account(client, monkeypatch, no_sync):
     client.post("/api/auth/login/start", json={"name": "Ana"})
-    state = server._pending_login["state"]
+    state = next(reversed(server._pending_logins))
     monkeypatch.setattr(
         TokenManager, "exchange_authorization_code", lambda tm, code, verifier: fake_tesla_login(tm, "user-2")
     )
@@ -766,7 +772,7 @@ def test_accounts_without_a_token_are_not_synced(client, monkeypatch, no_sync):
 
 def test_new_account_name_can_come_with_the_pasted_address(client, monkeypatch, no_sync):
     client.post("/api/auth/login/start")  # the dashboard starts the login before the name is typed
-    state = server._pending_login["state"]
+    state = next(reversed(server._pending_logins))
     monkeypatch.setattr(
         TokenManager, "exchange_authorization_code", lambda tm, code, verifier: fake_tesla_login(tm, "user-2")
     )
@@ -870,3 +876,113 @@ def test_api_json_is_compressed_but_pdfs_are_not(client):
 
     assert client.get("/api/analytics", headers=gzip).headers.get("content-encoding") == "gzip"
     assert "content-encoding" not in client.get("/api/download/big.pdf", headers=gzip).headers
+
+
+def _store(name, **meta):
+    import json as jsonlib
+
+    (server.config.invoice_path / f"{name}.pdf").write_bytes(b"%PDF")
+    (server.config.invoice_path / f"{name}.json").write_text(jsonlib.dumps({"filename": f"{name}.pdf", **meta}))
+
+
+def test_exports_can_be_limited_to_the_shown_invoices(client):
+    import io
+    import zipfile
+
+    _store("a", type="charging", date="2026-01-01T10:00:00")
+    _store("b", type="charging", date="2026-01-02T10:00:00")
+    only_b = {"filenames": ["b.pdf", "../../etc/passwd"]}
+    assert client.post("/api/export.csv", json=only_b).text.count("\n") == 2
+    with zipfile.ZipFile(io.BytesIO(client.post("/api/export.zip", json=only_b).content)) as archive:
+        assert archive.namelist() == ["b.pdf"]
+
+
+def test_csv_for_excel_with_a_decimal_comma(client):
+    date = "2026-01-01T10:30:00+01:00"
+    _store("a", type="charging", date=date, site_name="Großklein", total_cost=10.5, energy_kwh=25)
+    response = client.get("/api/export.csv?style=excel-comma")
+    assert response.content.startswith(b"\xef\xbb\xbf")
+    row = response.content.decode("utf-8-sig").splitlines()[1]
+    assert row.startswith("2026-01-01 10:30;charging;") and ";Großklein;" in row and ";25;10,5;" in row
+    # Scripts keep getting the plain format
+    plain = client.get("/api/export.csv").content
+    assert plain.startswith(b"date,") and b"2026-01-01T10:30:00+01:00" in plain
+
+
+def test_csv_neutralizes_hidden_formulas():
+    for text in ("=1+1", " =1+1", "\t=1+1", "\r=1+1", "@x"):
+        assert server._csv_safe(text).startswith("'")
+    assert server._csv_safe("Graz, Austria") == "Graz, Austria"
+
+
+def test_rescan_restores_metadata_from_the_file_name(client, monkeypatch):
+    vin = "5YJ3E7EB0KF000001"
+    name = f"tesla_subscription_invoice_{vin}_2025-01-01.pdf"
+    (server.config.invoice_path / name).write_bytes(b"%PDF")
+    (server.config.invoice_path / "manual.pdf").write_bytes(b"%PDF")
+    monkeypatch.setattr(server.downloader, "extract_cost_from_pdf", lambda *_: (9.99, "EUR"))
+    client.post("/api/files/rescan")
+    rows = client.get("/api/analytics").json()["data"]
+    assert len(rows) == 1  # no nameless row for a PDF that is none of ours
+    assert (rows[0]["type"], rows[0]["vin"], rows[0]["date"][:10], rows[0]["filename"]) == (
+        "subscription", vin, "2025-01-01", name,
+    )
+
+
+def test_two_logins_at_once_do_not_disturb_each_other(client, monkeypatch, no_sync):
+    from urllib.parse import parse_qs, urlparse
+
+    def start():
+        return parse_qs(urlparse(client.post("/api/auth/login/start").json()["url"]).query)["state"][0]
+
+    first, second = start(), start()
+    monkeypatch.setattr(
+        TokenManager, "exchange_authorization_code", lambda tm, code, verifier: fake_tesla_login(tm, "user-1")
+    )
+    for state in (first, second):
+        response = client.post(
+            "/api/auth/login/complete", json={"callback_url": f"tesla://auth/callback?code=C&state={state}"}
+        )
+        assert response.status_code == 200
+
+
+def test_test_email(client, monkeypatch):
+    assert client.post("/api/email/test", json={"to": "a@example.org"}).status_code == 400
+    monkeypatch.setattr(server.config, "email_server", "smtp.example.org")
+    monkeypatch.setattr(server.config, "email_from", "x@example.org")
+    sent = []
+    monkeypatch.setattr(server.emailer, "send_test", sent.append)
+    assert client.post("/api/email/test", json={"to": "a@example.org"}).json()["to"] == "a@example.org"
+    assert sent == ["a@example.org"]
+
+
+def test_fees_of_an_invoice(client):
+    import json as jsonlib
+
+    _store("a", type="charging")
+    assert client.get("/api/invoices/a.pdf/fees").json() == {"fees": []}  # saved before raw data was kept
+    fee = {"feeType": "PARKING", "usageBase": 5, "uom": "min", "rateBase": 1.0, "totalDue": 5.0, "currencyCode": "EUR"}
+    raw = {"session": {"fees": [fee, None], "vin": "***"}}
+    (server.config.invoice_path / "a.raw.json").write_text(jsonlib.dumps(raw))
+    assert client.get("/api/invoices/a.pdf/fees").json() == {
+        "fees": [{"type": "PARKING", "quantity": 5, "unit": "min", "rate": 1.0, "total": 5.0, "currency": "EUR"}]
+    }
+    assert client.get("/api/invoices/missing.pdf/fees").json() == {"fees": []}
+
+
+def test_email_a_selection(client, monkeypatch):
+    for key, value in {"email_server": "smtp.example.org", "email_from": "x@example.org"}.items():
+        monkeypatch.setattr(server.config, key, value)
+    _store("a", type="charging")
+    _store("b", type="charging")
+    sent = []
+    monkeypatch.setattr(
+        server.emailer, "send_selection",
+        lambda pdfs, to: sent.append(([p.name for p in pdfs], to)) or {"sent": len(pdfs), "emails": 1},
+    )
+    body = {"to": "y@example.org", "filenames": ["b.pdf", "a.pdf", "b.pdf"]}
+    assert client.post("/api/email/selection", json=body).json()["sent"] == 2
+    assert sent == [(["b.pdf", "a.pdf"], "y@example.org")]
+    assert client.post("/api/email/selection", json={**body, "filenames": []}).status_code == 422
+    assert client.post("/api/email/selection", json={**body, "filenames": ["../x.pdf"]}).status_code == 404
+    assert server._sending == set()

@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   cleanup:
-    uses: steiner-dominik/.github/.github/workflows/ghcr-cleanup.yml@a2918e26b78732026d1a5cec54011832eb8c541a # 2026.12.3
+    uses: steiner-dominik/.github/.github/workflows/ghcr-cleanup.yml@9b822632714abb272d1ada5b018823f1701cff0a # 2026.12.4
     permissions:
       packages: write
     with:

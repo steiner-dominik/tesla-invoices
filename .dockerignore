@@ -9,6 +9,8 @@
 secrets
 invoices
 docker.env
+example.env
+docker-compose.yml
 tests
 docs
 

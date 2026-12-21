@@ -56,7 +56,7 @@ def test_placeholders_match_english():
 def test_markup_only_uses_known_keys():
     en = _translations("en")
     html = (STATIC_DIR / "index.html").read_text()
-    keys = re.findall(r'data-i18n(?:-placeholder)?="([^"]+)"', html)
+    keys = re.findall(r'data-i18n(?:-placeholder|-label)?="([^"]+)"', html)
     assert keys, "index.html should carry data-i18n attributes"
     missing = sorted({k for k in keys if k not in en})
     assert not missing, f"index.html references translation keys missing from en.json: {missing}"
@@ -64,11 +64,11 @@ def test_markup_only_uses_known_keys():
 
 def test_scripts_only_use_known_keys():
     en = _translations("en")
-    js = (STATIC_DIR / "js" / "app.js").read_text()
+    js = "".join((STATIC_DIR / "js" / name).read_text() for name in ("app.js", "charts.js"))
     # t('key') / t("key") calls; dynamic prefixes like t('type_' + …) end
     # with an underscore and are skipped (their expansions are checked via
     # the markup/other literal uses).
     keys = re.findall(r"""\bt\(\s*['"]([a-z0-9_]+)['"]""", js)
-    assert keys, "app.js should call t()"
+    assert keys, "the scripts should call t()"
     missing = sorted({k for k in keys if not k.endswith("_") and k not in en})
-    assert not missing, f"app.js uses translation keys missing from en.json: {missing}"
+    assert not missing, f"a script uses translation keys missing from en.json: {missing}"

@@ -15,6 +15,7 @@ the same id back, and with it the invoices recorded under that id.
 import hashlib
 import secrets
 import shutil
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -64,9 +65,16 @@ class AccountRegistry:
         self.secrets_dir = config.refresh_token_path.parent
         self.registry_path = self.secrets_dir / "accounts.json"
         self.accounts_dir = self.secrets_dir / "accounts"
+        # Adopting a login runs in a worker thread, renaming in the event loop
+        self._lock = threading.Lock()
 
-    def _names(self) -> dict[str, str]:
-        data = storage.read_json(self.registry_path)
+    def _names(self, for_update: bool = False) -> dict[str, str]:
+        """``for_update``: refuse a damaged file instead of treating it as
+        empty, or saving would drop every account it held."""
+        try:
+            data = (storage.read_json_strict if for_update else storage.read_json)(self.registry_path)
+        except storage.StorageError as e:
+            raise AccountError(f"The account list is damaged: {e}. Restore or delete it, then try again.") from e
         return {k: str((v or {}).get("name") or "") for k, v in data.items() if isinstance(v, dict)}
 
     def _save_names(self, names: dict[str, str]) -> None:
@@ -112,7 +120,11 @@ class AccountRegistry:
         ``name``: a new account. Neither: the default account (the app's
         behaviour before multi-account support).
         """
-        names = self._names()
+        with self._lock:
+            return self._adopt(staged, target_id, name, sub)
+
+    def _adopt(self, staged: Account, target_id: str | None, name: str | None, sub: str) -> Account:
+        names = self._names(for_update=True)
         if target_id is None and name is not None:
             target = self._extra(account_id_for_sub(sub), clean_name(name))
             names[target.id] = target.name
@@ -141,19 +153,21 @@ class AccountRegistry:
         return target
 
     def rename(self, account_id: str, name: str) -> None:
-        names = self._names()
-        if account_id != DEFAULT_ID and account_id not in names:
-            raise AccountError("Unknown account")
-        names[account_id] = clean_name(name)
-        self._save_names(names)
+        with self._lock:
+            names = self._names(for_update=True)
+            if account_id != DEFAULT_ID and account_id not in names:
+                raise AccountError("Unknown account")
+            names[account_id] = clean_name(name)
+            self._save_names(names)
 
     def remove(self, account_id: str) -> None:
         """Forget an extra account and delete its tokens. Its invoices stay."""
         if account_id == DEFAULT_ID:
             raise AccountError("The main account cannot be removed")
-        names = self._names()
-        if account_id not in names:
-            raise AccountError("Unknown account")
-        del names[account_id]
-        self._save_names(names)
+        with self._lock:
+            names = self._names(for_update=True)
+            if account_id not in names:
+                raise AccountError("Unknown account")
+            del names[account_id]
+            self._save_names(names)
         shutil.rmtree(self.accounts_dir / account_id, ignore_errors=True)

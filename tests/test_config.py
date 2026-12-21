@@ -106,3 +106,41 @@ def test_from_ha_charging_invoice_switch(tmp_path):
     options = tmp_path / "options.json"
     options.write_text(json.dumps({"enable_charging_invoice": False}))
     assert Config.from_ha(options).enable_charging_invoice is False
+
+
+@pytest.mark.parametrize(
+    "text, expected", [("1", True), ("yes", True), ("ON", True), ("", True), ("0", False), ("No", False)]
+)
+def test_switches_accept_the_usual_spellings(monkeypatch, text, expected):
+    monkeypatch.setenv("ENABLE_CHARGING_INVOICE", text)
+    assert Config.from_env().enable_charging_invoice is expected
+
+
+def test_unknown_switch_values_are_refused(monkeypatch):
+    monkeypatch.setenv("ENABLE_EMAIL_EXPORT", "ture")
+    with pytest.raises(ConfigurationError, match="ENABLE_EMAIL_EXPORT"):
+        Config.from_env()
+
+
+def test_shipped_example_mail_settings_count_as_not_configured(tmp_path):
+    # Older versions of the HA app had them as defaults
+    options = tmp_path / "options.json"
+    email = {"from": "sender_mail@example.com", "to": "x@example.com", "mailserver": "mailserver.example.com"}
+    options.write_text(json.dumps({"enable_email_export": True, "email": email}))
+    config = Config.from_ha(options)
+    assert not config.enable_email_export and not config.email_server
+
+
+def test_example_env_file_is_valid(monkeypatch):
+    from pathlib import Path
+
+    for line in (Path(__file__).parent.parent / "example.env").read_text().splitlines():
+        if line and not line.startswith("#"):
+            monkeypatch.setenv(*line.split("=", 1))
+    config = Config.from_env()
+    assert config.polling_interval == 60 and config.allowed_hosts == () and not config.enable_email_export
+
+
+def test_email_security_is_validated(tmp_path):
+    with pytest.raises(ConfigurationError, match="email security"):
+        make_config(tmp_path, email_security="ssl3")

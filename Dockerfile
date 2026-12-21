@@ -1,9 +1,10 @@
 # uv only exports the lockfile during the build; it never ends up in the
 # final image. A named stage (rather than an inline --mount image) so
 # Dependabot sees and bumps the pinned uv version.
-FROM ghcr.io/astral-sh/uv:0.14.0 AS uv
+FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv
 
-FROM python:3.15-alpine
+# Pinned by digest so a build always uses the reviewed image; Dependabot bumps it.
+FROM python:3.15-alpine@sha256:13776e2caf0d34b5e76aedb7cec8682d4912b694e2cfda15ec7391124c1d211b
 
 # Release version (CalVer YYYY.M.N), passed in by the release workflow.
 ARG VERSION=dev

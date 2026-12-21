@@ -16,7 +16,14 @@ from collections.abc import Iterable
 from contextlib import suppress
 from pathlib import Path
 
+from app.privacy import redact_vin
+
 logger = logging.getLogger(__name__)
+
+
+class StorageError(Exception):
+    """A file exists but could not be read, so it must not be overwritten."""
+
 
 # Tesla's own answer about a charging session, saved next to the PDF it
 # belongs to. Only there to be read by humans; not a metadata sidecar.
@@ -44,9 +51,24 @@ def read_json(path: Path) -> dict:
     except FileNotFoundError:
         return {}
     except (ValueError, OSError):
-        logger.warning(f"Could not parse {path.name}, treating it as empty")
+        logger.warning(f"Could not parse {redact_vin(path.name)}, treating it as empty")
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def read_json_strict(path: Path) -> dict:
+    """Like ``read_json`` for a read-modify-write of data that cannot be
+    fetched again: a damaged or unreadable file raises instead of counting as
+    empty, because writing the result back would wipe what it held."""
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return {}
+    except (ValueError, OSError) as e:
+        raise StorageError(f"{redact_vin(path.name)} exists but cannot be read ({type(e).__name__})") from e
+    if not isinstance(data, dict):
+        raise StorageError(f"{redact_vin(path.name)} does not hold the expected data")
+    return data
 
 
 # Parsed-sidecar cache for the read-heavy dashboard endpoints: every
@@ -104,6 +126,9 @@ def write_bytes_atomic(path: Path, content: bytes) -> None:
             # These are invoices and their metadata, not secrets — token
             # files are written elsewhere and stay 0600.
             os.fchmod(tmp.fileno(), 0o644)
+            # Without this a power loss can leave the renamed file empty.
+            tmp.flush()
+            os.fsync(tmp.fileno())
         os.replace(tmp_name, path)
     except BaseException:
         with suppress(OSError):
@@ -120,9 +145,18 @@ def update_json(path: Path, updates: dict, remove: Iterable[str] = ()) -> bool:
     as one locked read-modify-write. Keys written by other components
     survive, and unchanged files are not rewritten (spares flash storage).
     Returns True when the file was actually written.
+
+    A file that exists but cannot be *read* (I/O or permission error) raises:
+    merging into "nothing" would drop its ``email_sent`` flag. One that reads
+    fine but holds garbage is replaced, there is nothing left to save.
     """
     removed = set(remove)
     with _LOCK:
+        if path.exists():
+            try:
+                path.read_bytes()
+            except OSError as e:
+                raise StorageError(f"{redact_vin(path.name)} cannot be read ({type(e).__name__})") from e
         existing = read_json(path)
         merged = {k: v for k, v in {**existing, **updates}.items() if k not in removed}
         if merged == existing and path.exists():

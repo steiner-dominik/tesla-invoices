@@ -6,8 +6,13 @@ line that mentions a local file name or path must pass it through
 ``redact_vin()`` first. The last four characters are kept so log lines stay
 correlatable with a specific vehicle, matching the "VIN ending in XXXX"
 labels used elsewhere in the logs.
+
+``RedactingFormatter`` is the safety net below that: libraries log on their
+own (urllib3 prints the request URL, with the VIN in it, on every retry), and
+so do tracebacks.
 """
 
+import logging
 import re
 
 # A VIN is exactly 17 characters from [A-HJ-NPR-Z0-9] (I, O and Q are never
@@ -20,6 +25,13 @@ _VIN_RE = re.compile(r"(?<![A-HJ-NPR-Z0-9])[A-HJ-NPR-Z0-9]{13}([A-HJ-NPR-Z0-9]{4
 def redact_vin(text: object) -> str:
     """Replace every full VIN in ``text`` with ``…<last 4 characters>``."""
     return _VIN_RE.sub(r"…\1", str(text))
+
+
+class RedactingFormatter(logging.Formatter):
+    """Redacts the finished log line, whichever library wrote it."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_vin(super().format(record))
 
 
 def redact_vin_in_filename(filename: str) -> str:
