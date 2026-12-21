@@ -1,9 +1,97 @@
 <!-- https://developers.home-assistant.io/docs/apps/presentation#keeping-a-changelog -->
-## Unreleased
+## 2026.12.1
+
+**Please check when updating (Docker):**
+
+- `docker.env` is now `.env`. If you take over the new `docker-compose.yml`,
+  rename your file; otherwise its settings, a web UI login included, are no
+  longer used. The template is now called `example.env`.
+- Without a web UI login, the dashboard only opens under an IP address or a
+  local name. For a domain of your own, set `ALLOWED_HOSTS`.
+- `ENABLE_…` switches now accept `1`, `yes` and `on` (which used to mean
+  "off"). Anything unknown stops the app with an error instead of meaning "off".
+- Without `POLLING_INTERVAL`, the app checks every 60 instead of 15 minutes.
+- `/docs` and `/openapi.json` are gone, and `GET /api/files` no longer contains
+  previews (see the API section of the README).
+
+**Home Assistant:** other apps can no longer connect to the app directly, only
+through Home Assistant.
+
+**Nothing to do for older invoices:** the first start after the update runs one
+full sync in the background. It refreshes the data of invoices you already have,
+without downloading their PDFs again, and adds invoices of former cars. It
+emails nothing; invoices it finds go to the email backlog.
+
+Syncing:
+
+- **Problems are visible**: failed downloads and emails appear in the
+  dashboard instead of "ok", and invoices without a PDF are marked.
+- **You are told when syncing stops working**: a Home Assistant notification,
+  or an email to `ALERT_EMAIL_TO`.
+- One failing car or invoice type no longer stops the rest of the sync.
+- Invoices of cars that left the account are downloaded.
+- A routine sync no longer downloads the whole charging history each time.
+- An unexpected answer from Tesla is an error, not "no invoices".
+- A failed token renewal no longer stops syncing while the current token is
+  valid, and a new refresh token can no longer get lost while it is stored.
+- A changed time zone no longer downloads and emails invoices a second time.
+- Deleted invoices are not emailed again when they come back, and can be
+  excluded from future downloads.
+- Amounts like `1 234,56` or `1'234.50` are read correctly, and addresses are
+  no longer mistaken for amounts. "unknown" is shown if no amount is found.
+- The price per kWh leaves out idle and parking fees, and minutes are no longer
+  shown as kWh.
+
+Dashboard:
+
+- **Statistics**: comparison with the year before, cost per location, average
+  price per kWh over time, and heatmaps by weekday and time and by month.
+- **Invoices have their own tab.** On large screens the list scrolls under
+  fixed headers instead of making the page long. It is grouped by month with
+  subtotals.
+- **Invoice details**: click a row to see the PDF next to all figures, Tesla's
+  individual fees and who the invoice was emailed to. The arrow keys move on to
+  the next one.
+- **Select several invoices** (whole months, or a range with Shift) to email
+  them together or download them as ZIP or CSV.
+- **Home Assistant sensors**: cost and energy of this month, last sync, login.
+- New: **Sync now**, sync progress, email status with a filter, a test email,
+  totals in every currency, and the app version.
+- CSV and ZIP export what the filters show; the CSV opens correctly in Excel.
+- A card layout for phones, and better keyboard and screen reader support.
+- Pressing Enter on "Cancel" no longer confirms the dialog.
+- Emailing an invoice to someone else keeps it in the backlog for the
+  configured recipient.
+
+Security:
+
+- In Home Assistant, only ingress can connect; other apps on the internal
+  network could read and delete invoices before.
+- Protection against DNS rebinding and clickjacking, a Content Security
+  Policy, and a limit on wrong passwords.
+- **Logs no longer contain the full VIN.** Earlier logs did, in connection
+  error messages: remove it before you share old logs.
+- Docker: `PUID`/`PGID`, no unneeded privileges, base images pinned by digest.
+
+Also in this version:
+
+- **Internal documents are recognized** ([home-assistant-apps#4](https://github.com/steiner-dominik/home-assistant-apps/issues/4)):
+  in Portugal Tesla adds an internal document ("Documento interno") to every
+  charging session next to the invoice. It gets its own label in the dashboard
+  and is no longer emailed automatically (sending it by hand still works).
+  Only the Portuguese document is recognized so far. The ones already stored
+  are labelled by the full sync mentioned above.
+- **Charging sessions with several documents are counted once** in the totals,
+  charts and email summaries, whatever the document's language. In the CSV
+  export only one of the rows carries cost and energy, and a new last column
+  `document_type` says `invoice` or `internal`.
+- **Tesla's raw data is saved next to each charging PDF** as `….raw.json`, to
+  attach to bug reports. The VIN and account ids are masked; see the README.
+
+## 2026.12.0
 
 - Versioning switches to CalVer **`YYYY.M.N`** like Home Assistant (e.g.
-  `2026.12.12`; the counter starts above the `2026.12.11` day used before so
-  the version still sorts higher). Releases are cut with **Actions → Release**.
+  `2026.12.0`). Releases are cut with **Actions → Release**.
 - Python 3.15 also for development and CI (`requires-python`, `.python-version`).
 - CI: shared workflows (gitleaks, Conventional-Commit PR titles, Dependabot
   auto-merge for patch/minor), OpenSSF Scorecard, release images with a

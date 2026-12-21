@@ -32,7 +32,8 @@
     <header>
         <h1>Tesla Invoices</h1>
         <div class="header-right">
-            <span id="sync-chip" data-i18n="chip_loading">Loading…</span>
+            <span id="sync-chip" role="status" data-i18n="chip_loading">Loading…</span>
+            <button id="sync-now-btn" class="btn small" type="button" disabled data-i18n="btn_sync_now">Sync now</button>
             <!-- One button per language in static/i18n/languages.json,
                  built by js/i18n.js -->
             <div class="theme-toggle" role="group" aria-label="Language" id="lang-toggle"></div>
@@ -54,33 +55,43 @@
             Tesla connection; no invoices will be downloaded. Enable at least one invoice type in
             the app configuration to resume downloads.
         </div>
-        <div id="sync-banner" class="banner" hidden></div>
+        <div id="sync-banner" class="banner error-banner" role="alert" hidden>
+            <span id="sync-banner-text"></span>
+            <button id="sync-banner-reconnect" class="btn primary" type="button" hidden data-i18n="account_reconnect">Reconnect</button>
+        </div>
 
-        <nav class="tabs">
-            <button class="tab-btn active" type="button" data-tab="tab-dashboard" data-i18n="tab_dashboard">Dashboard</button>
-            <button class="tab-btn" type="button" data-tab="tab-files" data-i18n="tab_files">Files</button>
-            <button class="tab-btn" type="button" data-tab="tab-maintenance" data-i18n="tab_maintenance">Maintenance</button>
+        <nav class="tabs" role="tablist">
+            <button class="tab-btn active" type="button" role="tab" aria-selected="true" data-tab="tab-dashboard" data-i18n="tab_dashboard">Dashboard</button>
+            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="tab-invoices" data-i18n="card_invoices">Invoices</button>
+            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="tab-files" data-i18n="tab_files">Files</button>
+            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="tab-maintenance" data-i18n="tab_maintenance">Maintenance</button>
         </nav>
 
-        <section id="tab-dashboard">
-            <div class="filter-bar">
-                <input type="search" id="filter-search" placeholder="Search location, vehicle, file…" data-i18n-placeholder="search_placeholder">
-                <select id="filter-year"><option value="" data-i18n="all_years">All years</option></select>
-                <select id="filter-account" hidden><option value="" data-i18n="all_accounts">All accounts</option></select>
-                <select id="filter-vehicle"><option value="" data-i18n="all_vehicles">All vehicles</option></select>
-                <select id="filter-type">
-                    <option value="" data-i18n="all_types">All types</option>
-                    <option value="charging" data-i18n="type_charging">Charging</option>
-                    <option value="subscription" data-i18n="type_subscription">Subscription</option>
-                </select>
-                <span class="spacer"></span>
-                <!-- Buttons (not plain links): the export endpoints require the
-                     X-Requested-With header, so hot-linking them cross-site for
-                     resource exhaustion is blocked. -->
-                <button class="btn" id="export-csv-btn" type="button" data-i18n="export_csv">Export CSV</button>
-                <button class="btn" id="export-zip-btn" type="button" data-i18n="download_zip">Download all (ZIP)</button>
-            </div>
+        <div class="filter-bar" id="filter-bar">
+            <input type="search" id="filter-search" placeholder="Search location, vehicle, file…" data-i18n-placeholder="search_placeholder" aria-label="Search" data-i18n-label="search_label">
+            <select id="filter-year" data-i18n-label="th_year"><option value="" data-i18n="all_years">All years</option></select>
+            <select id="filter-account" data-i18n-label="account_title" hidden><option value="" data-i18n="all_accounts">All accounts</option></select>
+            <select id="filter-vehicle" data-i18n-label="th_vehicle"><option value="" data-i18n="all_vehicles">All vehicles</option></select>
+            <select id="filter-type" data-i18n-label="th_type">
+                <option value="" data-i18n="all_types">All types</option>
+                <option value="charging" data-i18n="type_charging">Charging</option>
+                <option value="subscription" data-i18n="type_subscription">Subscription</option>
+            </select>
+            <select id="filter-email" hidden data-i18n-label="email_filter_label">
+                <option value="" data-i18n="email_filter_label">Email: all</option>
+                <option value="sent" data-i18n="email_status_sent">Emailed</option>
+                <option value="skipped" data-i18n="email_status_skipped">Not emailed (backlog)</option>
+                <option value="waiting" data-i18n="email_status_waiting">Waiting to be emailed</option>
+            </select>
+            <span class="spacer"></span>
+            <!-- Buttons (not plain links): the export endpoints require the
+                 X-Requested-With header, so hot-linking them cross-site for
+                 resource exhaustion is blocked. -->
+            <button class="btn" id="export-csv-btn" type="button" data-i18n="export_csv">Export CSV</button>
+            <button class="btn" id="export-zip-btn" type="button" data-i18n="download_zip">Download ZIP</button>
+        </div>
 
+        <section id="tab-dashboard" role="tabpanel">
             <div class="cards">
                 <div class="panel card"><h3 data-i18n="card_invoices">Invoices</h3><p id="stat-count">-</p></div>
                 <div class="panel card"><h3 data-i18n="card_energy">Energy Charged</h3><p class="kwh" id="stat-kwh">-</p></div>
@@ -105,33 +116,102 @@
                 </div>
             </div>
 
-            <div class="panel table-wrap">
+            <div class="charts">
+                <div class="panel chart-card" id="years-card">
+                    <div class="chart-head">
+                        <h3 id="chart-years-title" data-i18n="chart_years">Compared with the year before</h3>
+                        <span class="chart-caption" id="caption-years"></span>
+                    </div>
+                    <div class="legend" id="legend-years"></div>
+                    <div id="chart-years"></div>
+                    <table class="mini-table">
+                        <thead>
+                            <tr>
+                                <th scope="col" data-i18n="th_year">Year</th>
+                                <th scope="col" class="num">kWh</th>
+                                <th scope="col" class="num" id="years-cost-head" data-i18n="th_cost">Cost</th>
+                                <th scope="col" class="num" data-i18n="th_perkwh">Price/kWh</th>
+                                <th scope="col" class="num" data-i18n="th_change">Change</th>
+                            </tr>
+                        </thead>
+                        <tbody id="years-table-body"></tbody>
+                    </table>
+                    <p class="chart-note" id="years-note" data-i18n="years_note" hidden>The current year is compared with the same days of the year before.</p>
+                </div>
+                <div class="panel chart-card">
+                    <div class="chart-head">
+                        <h3 id="chart-locations-title" data-i18n="chart_locations">Cost per location</h3>
+                        <span class="chart-caption" id="caption-locations"></span>
+                    </div>
+                    <div id="chart-locations"></div>
+                </div>
+                <div class="panel chart-card">
+                    <div class="chart-head">
+                        <h3 data-i18n="chart_price">Average price per kWh</h3>
+                        <span class="chart-caption" id="caption-price"></span>
+                    </div>
+                    <div id="chart-price"></div>
+                    <p class="chart-note" data-i18n="price_note">Weighted by energy, without idle fees and free sessions.</p>
+                </div>
+                <div class="panel chart-card">
+                    <div class="chart-head"><h3 data-i18n="heatmap_week">Charging by weekday and time</h3></div>
+                    <div id="heatmap-week"></div>
+                    <p class="chart-note" data-i18n="heatmap_note">Number of charging sessions, by the time they ended.</p>
+                </div>
+                <div class="panel chart-card wide">
+                    <div class="chart-head"><h3 data-i18n="heatmap_year">Charging by month</h3></div>
+                    <div id="heatmap-year"></div>
+                </div>
+            </div>
+        </section>
+
+        <section id="tab-invoices" role="tabpanel" hidden>
+            <div class="list-head">
+                <span id="list-summary"></span>
+            <select id="mobile-sort" data-i18n-label="sort_label">
+                    <option value="date:-1" data-i18n="sort_newest">Newest first</option>
+                    <option value="date:1" data-i18n="sort_oldest">Oldest first</option>
+                    <option value="cost:-1" data-i18n="sort_cost">Highest cost first</option>
+                    <option value="energy:-1" data-i18n="sort_energy">Most energy first</option>
+                    <option value="perkwh:-1" data-i18n="sort_perkwh">Highest price/kWh first</option>
+                </select>
+            </div>
+            <div class="panel table-wrap" id="invoice-table-wrap" tabindex="0" role="region" data-i18n-label="card_invoices">
                 <table>
                     <thead>
                         <tr>
-                            <th class="sortable" data-sort="date"><span data-i18n="th_date">Date</span> <span class="arrow"></span></th>
-                            <th class="sortable" data-sort="vehicle"><span data-i18n="th_vehicle">Vehicle</span> <span class="arrow"></span></th>
-                            <th class="sortable" data-sort="type"><span data-i18n="th_type">Type</span> <span class="arrow"></span></th>
-                            <th class="sortable" data-sort="location"><span data-i18n="th_location">Location</span> <span class="arrow"></span></th>
-                            <th class="sortable num" data-sort="energy"><span data-i18n="th_energy">Energy (kWh)</span> <span class="arrow"></span></th>
-                            <th class="sortable num" data-sort="cost"><span data-i18n="th_cost">Cost</span> <span class="arrow"></span></th>
-                            <th class="sortable num" data-sort="perkwh"><span data-i18n="th_perkwh">Price/kWh</span> <span class="arrow"></span></th>
+                            <td class="tick" id="select-all"></td>
+                            <th class="sortable" data-sort="date"><button type="button"><span data-i18n="th_date">Date</span> <span class="arrow" aria-hidden="true"></span></button></th>
+                            <th class="sortable" data-sort="vehicle"><button type="button"><span data-i18n="th_vehicle">Vehicle</span> <span class="arrow" aria-hidden="true"></span></button></th>
+                            <th class="sortable" data-sort="type"><button type="button"><span data-i18n="th_type">Type</span> <span class="arrow" aria-hidden="true"></span></button></th>
+                            <th class="sortable" data-sort="location"><button type="button"><span data-i18n="th_location">Location</span> <span class="arrow" aria-hidden="true"></span></button></th>
+                            <th class="sortable num" data-sort="energy"><button type="button"><span data-i18n="th_energy">Energy (kWh)</span> <span class="arrow" aria-hidden="true"></span></button></th>
+                            <th class="sortable num" data-sort="cost"><button type="button"><span data-i18n="th_cost">Cost</span> <span class="arrow" aria-hidden="true"></span></button></th>
+                            <th class="sortable num" data-sort="perkwh"><button type="button"><span data-i18n="th_perkwh">Price/kWh</span> <span class="arrow" aria-hidden="true"></span></button></th>
                             <th class="num" data-i18n="th_actions">Actions</th>
                         </tr>
                     </thead>
                     <tbody id="invoice-table-body">
-                        <tr><td colspan="8" class="center" data-i18n="loading_data">Loading data…</td></tr>
+                        <tr><td colspan="9" class="center" data-i18n="loading_data">Loading data…</td></tr>
                     </tbody>
                 </table>
             </div>
+            <div id="selection-bar" role="region" data-i18n-label="selection_label" hidden>
+                <span id="selection-text" role="status"></span>
+                <button id="selection-email" class="btn primary" type="button" data-i18n="action_email">Email</button>
+                <button id="selection-zip" class="btn" type="button">ZIP</button>
+                <button id="selection-csv" class="btn" type="button">CSV</button>
+                <button id="selection-clear" class="btn" type="button" data-i18n="selection_clear">Clear selection</button>
+            </div>
+            <button id="show-more-btn" class="btn show-more" type="button" hidden></button>
         </section>
 
-        <section id="tab-files" hidden>
+        <section id="tab-files" role="tabpanel" hidden>
             <div class="panel panel-pad">
                 <div class="browser-header">
-                    <h2 class="panel-title" style="margin:0;" data-i18n="files_title">Stored files</h2>
-                    <div style="display:flex; gap:0.5rem; align-items:center;">
-                        <span id="files-browser-status" style="color: var(--muted); font-size:0.8rem;"></span>
+                    <h2 class="panel-title flush" data-i18n="files_title">Stored files</h2>
+                    <div class="browser-tools">
+                        <span id="files-browser-status"></span>
                         <button id="files-refresh-btn" class="btn" type="button" data-i18n="files_refresh">Refresh</button>
                     </div>
                 </div>
@@ -142,7 +222,7 @@
             </div>
         </section>
 
-        <section id="tab-maintenance" hidden>
+        <section id="tab-maintenance" role="tabpanel" hidden>
             <div class="panel maint-section">
                 <h3 data-i18n="account_title">Tesla account</h3>
                 <p data-i18n="account_text">
@@ -168,6 +248,13 @@
             </div>
 
             <div class="panel maint-section">
+                <h3 data-i18n="maint_email_title">Email settings</h3>
+                <p data-i18n="maint_email_text">Sends a short message without an invoice, to check that the configured mail server works.</p>
+                <button id="test-email-btn" class="btn" type="button" disabled data-i18n="btn_test_email">Send test email</button>
+                <span id="test-email-status" class="maint-status" role="status"></span>
+            </div>
+
+            <div class="panel maint-section">
                 <h3 data-i18n="maint_backlog_title">Email backlog</h3>
                 <p data-i18n="maint_backlog_text">
                     Invoices synced while email export was disabled (or during a sync with email sending
@@ -183,10 +270,17 @@
                 <p data-i18n="maint_rescan_text">
                     Re-extracts cost and currency from the stored subscription PDFs with the current
                     parser. Useful after an app update when older metadata contains wrong values.
-                    Charging figures come from the Tesla API and are refreshed by a sync instead.
+                    For charging PDFs it checks whether they are an invoice or an internal document;
+                    their figures come from the Tesla API and are refreshed by a sync instead.
                 </p>
                 <button id="rescan-btn" class="btn primary" type="button" data-i18n="btn_rescan">Re-scan PDFs</button>
                 <span id="rescan-status" class="maint-status"></span>
+            </div>
+
+            <div class="panel maint-section" id="blocked-section" hidden>
+                <h3 data-i18n="blocked_title">Deleted invoices</h3>
+                <p id="blocked-text"></p>
+                <button id="allow-deleted-btn" class="btn" type="button" data-i18n="btn_allow_deleted">Allow downloading them again</button>
             </div>
 
             <div class="panel maint-section">
@@ -203,7 +297,7 @@
     </main>
 
     <footer>
-        <span>Tesla Invoices</span>
+        <span>Tesla Invoices <span id="app-version"></span></span>
         <span>·</span>
         <a href="https://dominik.st/einer" target="_blank" rel="noopener">dominik.st/einer</a>
         <span>·</span>
@@ -212,24 +306,33 @@
         <span data-i18n="footer_disclaimer">Not affiliated with Tesla, Inc.</span>
     </footer>
 
-    <div id="pdf-modal" class="modal" hidden>
+    <dialog id="pdf-modal" class="modal" aria-labelledby="pdf-modal-title">
         <div class="modal-box">
             <div class="modal-head">
                 <span class="title" id="pdf-modal-title">Invoice</span>
                 <div class="actions">
+                    <button id="details-prev" class="btn details-only" type="button" data-i18n-label="details_prev">‹</button>
+                    <button id="details-next" class="btn details-only" type="button" data-i18n-label="details_next">›</button>
                     <a id="pdf-modal-dl" class="btn" download data-i18n="action_download">Download</a>
-                    <button id="pdf-modal-close" class="btn" type="button" data-i18n="pdf_close">Close</button>
+                    <button id="pdf-modal-close" class="btn" type="button" autofocus data-i18n="pdf_close">Close</button>
                 </div>
             </div>
             <div class="modal-body">
+                <div class="details details-only">
+                    <div id="details-body"></div>
+                    <div class="details-actions">
+                        <button id="details-pdf" class="btn" type="button" data-i18n="details_show_pdf">Show PDF</button>
+                        <button id="details-email" class="btn" type="button" data-i18n="action_email">Email</button>
+                    </div>
+                </div>
                 <iframe id="pdf-modal-frame" title="Invoice PDF"></iframe>
             </div>
         </div>
-    </div>
+    </dialog>
 
-    <div id="auth-modal" class="modal" hidden>
+    <dialog id="auth-modal" class="modal" aria-labelledby="auth-modal-title">
         <div class="modal-box dialog-box wide">
-            <div class="modal-head"><span class="title" data-i18n="auth_dlg_title">Connect Tesla account</span></div>
+            <div class="modal-head"><span class="title" id="auth-modal-title" data-i18n="auth_dlg_title">Connect Tesla account</span></div>
             <div class="dialog-body">
                 <label id="auth-name-row" class="auth-name" hidden>
                     <span data-i18n="account_name_label">Name for this account</span>
@@ -260,6 +363,8 @@
 
                 <div id="auth-token-pane" hidden>
                     <p data-i18n="auth_token_text">If the browser sign-in does not work, you can create a refresh token with a trusted third-party tool — e.g. tesla_auth (Windows/macOS/Linux) or the "Auth app for Tesla" (iOS) — and paste it here. The token is verified with Tesla before it is stored.</p>
+                    <p><a href="https://github.com/adriankumpf/tesla_auth/releases" target="_blank" rel="noopener">tesla_auth</a>
+                        · <a href="https://apps.apple.com/us/app/auth-app-for-tesla/id1552058613" target="_blank" rel="noopener">Auth app for Tesla</a></p>
                     <input id="auth-token-input" type="text" data-i18n-placeholder="auth_token_placeholder" placeholder="Paste your Tesla refresh token (starts with &quot;eyJ…&quot;)" autocomplete="off">
                 </div>
 
@@ -270,14 +375,14 @@
                 <button id="auth-complete" class="btn primary" type="button" data-i18n="btn_auth_complete">Connect</button>
             </div>
         </div>
-    </div>
+    </dialog>
 
-    <div id="app-dialog" class="modal" hidden>
+    <dialog id="app-dialog" class="modal" aria-labelledby="dialog-title">
         <div class="modal-box dialog-box">
             <div class="modal-head"><span class="title" id="dialog-title"></span></div>
             <div class="dialog-body">
                 <p id="dialog-message"></p>
-                <input id="dialog-input" type="email" hidden>
+                <input id="dialog-input" type="text" aria-labelledby="dialog-message" hidden>
                 <label id="dialog-check-wrap" hidden>
                     <input type="checkbox" id="dialog-check">
                     <span id="dialog-check-label"></span>
@@ -289,11 +394,12 @@
                 <button id="dialog-ok" class="btn primary" type="button">OK</button>
             </div>
         </div>
-    </div>
+    </dialog>
 
     <!-- Plain scripts (not modules) so the order is guaranteed and the app
          also works in older embedded webviews; i18n.js must come first. -->
     <script src="static/js/i18n.js"></script>
+    <script src="static/js/charts.js"></script>
     <script src="static/js/app.js"></script>
 </body>
 </html>

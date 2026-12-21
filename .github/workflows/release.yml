@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   version:
-    uses: steiner-dominik/.github/.github/workflows/calver.yml@a2918e26b78732026d1a5cec54011832eb8c541a # 2026.12.3
+    uses: steiner-dominik/.github/.github/workflows/calver.yml@9b822632714abb272d1ada5b018823f1701cff0a # 2026.12.4
     permissions:
       contents: write
     with:
@@ -39,7 +39,7 @@ jobs:
 
   publish:
     needs: [version, test]
-    uses: steiner-dominik/.github/.github/workflows/docker-release.yml@a2918e26b78732026d1a5cec54011832eb8c541a # 2026.12.3
+    uses: steiner-dominik/.github/.github/workflows/docker-release.yml@9b822632714abb272d1ada5b018823f1701cff0a # 2026.12.4
     permissions:
       contents: read
       packages: write
@@ -62,10 +62,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.version.outputs.version }}
+          # This job may write to the repository; the tools it runs may not.
+          persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: |
           uv export --frozen --no-dev --no-emit-project --output-file requirements.txt
-          uvx --from cyclonedx-bom cyclonedx-py requirements requirements.txt --of JSON -o sbom.cdx.json
+          uvx --from cyclonedx-bom==9.0.2 cyclonedx-py requirements requirements.txt --of JSON -o sbom.cdx.json
       - env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.version.outputs.version }}
@@ -76,7 +78,7 @@ jobs:
   finalize:
     needs: [version, test, publish, sbom]
     if: needs.version.outputs.draft == 'true'
-    uses: steiner-dominik/.github/.github/workflows/finalize-release.yml@a2918e26b78732026d1a5cec54011832eb8c541a # 2026.12.3
+    uses: steiner-dominik/.github/.github/workflows/finalize-release.yml@9b822632714abb272d1ada5b018823f1701cff0a # 2026.12.4
     permissions:
       contents: write
     with:

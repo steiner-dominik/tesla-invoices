@@ -370,3 +370,69 @@ def test_send_pending_continues_after_unreadable_pdf(tmp_path, monkeypatch):
     assert "email_sent" in good_meta
     broken_meta = json.loads((config.invoice_path / "a_broken.json").read_text())
     assert "email_sent" not in broken_meta  # retried on the next cycle
+
+
+def test_a_copy_for_someone_else_keeps_the_invoice_in_the_backlog(tmp_path, monkeypatch):
+    config = _email_config(tmp_path)
+    pdf = config.invoice_path / "a.pdf"
+    pdf.write_bytes(b"%PDF")
+    pdf.with_suffix(".json").write_text(json.dumps({"email_skipped": 1}))
+    _install_dummy_smtp(monkeypatch, [])
+    exporter = EmailExporter(config)
+
+    exporter.send_single(pdf, to="me@example.com")
+    metadata = json.loads(pdf.with_suffix(".json").read_text())
+    assert "email_skipped" in metadata and "email_sent" not in metadata
+    assert [r["to"] for r in metadata["email_recipients"]] == ["me@example.com"]
+
+    exporter.send_single(pdf, to="B@example.com")  # the configured recipient
+    metadata = json.loads(pdf.with_suffix(".json").read_text())
+    assert "email_sent" in metadata and "email_skipped" not in metadata
+
+
+def test_plain_smtp_only_when_asked_for(tmp_path, monkeypatch):
+    config = _email_config(tmp_path)
+    sent, upgraded = [], []
+    _install_dummy_smtp(monkeypatch, sent)
+    import smtplib
+
+    monkeypatch.setattr(smtplib.SMTP, "starttls", lambda self, context=None: upgraded.append(1))
+    EmailExporter(config).send_test("b@example.com")
+    assert upgraded == [1]
+    config.email_security = "none"
+    EmailExporter(config).send_test("b@example.com")
+    assert upgraded == [1] and len(sent) == 2
+
+
+def test_failed_sends_are_counted(tmp_path, monkeypatch):
+    config = _email_config(tmp_path)
+    _mark_export_enabled(config)
+    (config.invoice_path / "a.pdf").write_bytes(b"%PDF")
+
+    def refuse(*args, **kwargs):
+        raise OSError("connection refused")
+
+    monkeypatch.setattr("smtplib.SMTP", refuse)
+    assert EmailExporter(config).send_pending() == 1
+    _install_dummy_smtp(monkeypatch, [])
+    assert EmailExporter(config).send_pending() == 0
+
+
+def test_a_selection_goes_out_combined(tmp_path, monkeypatch):
+    config = _email_config(tmp_path)
+    pdfs = []
+    for name in "abc":
+        pdf = config.invoice_path / f"{name}.pdf"
+        pdf.write_bytes(b"%PDF")
+        pdf.with_suffix(".json").write_text(json.dumps({"filename": pdf.name, "email_skipped": 1}))
+        pdfs.append(pdf)
+    sent = []
+    _install_dummy_smtp(monkeypatch, sent)
+    exporter = EmailExporter(config)
+
+    assert exporter.send_selection(pdfs[:2], "me@example.com") == {"sent": 2, "emails": 1}
+    assert len(list(sent[0].iter_attachments())) == 2
+    assert "automatic email export" not in sent[0].get_body().get_content()
+    assert len(exporter._skipped_invoices()) == 3  # only a copy, the backlog is for someone else
+    exporter.send_selection(pdfs[:2], "b@example.com")
+    assert exporter._skipped_invoices() == [pdfs[2]]

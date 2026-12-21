@@ -1,14 +1,15 @@
 import logging
 import os
 import re
-from collections.abc import Iterable
-from datetime import datetime
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from app import api, storage
+from app import api, deletions, documents, storage
 from app.accounts import DEFAULT_ID, owner_of
-from app.api import TeslaAPIClient
+from app.api import TeslaAPIClient, TeslaAuthError
 from app.config import Config
 from app.privacy import redact_vin
 
@@ -17,19 +18,34 @@ logger = logging.getLogger(__name__)
 # Bump whenever the metadata/PDF-extraction logic changes: sidecar JSON files
 # with an older (or missing) meta_version are considered stale and re-derived
 # on the next sync or rescan.
-METADATA_VERSION = 3
+METADATA_VERSION = 4
 
+# Only real currency codes (the countries Tesla sells in): with "any three
+# capitals", "CAL 94304" in an address was read as an amount of 94,304 CAL.
+_CURRENCY_CODES = (
+    "AED AUD BGN BRL CAD CHF CLP CNY COP CZK DKK EUR GBP HKD HRK HUF IDR ILS INR ISK JOD JPY KRW MAD MOP MXN "
+    "MYR NOK NZD PHP PLN QAR RON SAR SEK SGD THB TRY TWD USD ZAR"
+).split()
 # Currency stays case-sensitive ("EUR", not "due"); keywords are matched
 # case-insensitively via the scoped (?i:...) group below.
-_CURRENCY_RE = r"(?:\b[A-Z]{3}\b|US\$|€|\$|£)"
-_AMOUNT_RE = r"-?\d+(?:[.,]\d{3})*(?:[.,]\d{1,2})?"
+_CURRENCY_RE = rf"(?:\b(?:{'|'.join(_CURRENCY_CODES)})\b|US\$|€|\$|£|\bkr\b|zł|Kč)"
+# 1 234,56 / 1'234.50: a space or apostrophe only groups thousands if decimals
+# follow, or two neighbouring numbers would be read as one.
+_AMOUNT_RE = (
+    r"(?:-?\d{1,3}(?:[ \u00a0\u202f'\u2019]\d{3})+[.,]\d{2}(?!\d)|-?\d+(?:[.,]\d{3})*(?:[.,]\d{1,2})?)"
+)
+_TOTAL_WORDS_RE = (
+    r"(?i:gesamtbetrag|total\s+amount|amount\s+due|total\s+due|grand\s+total"
+    r"|importe\s+total|montant\s+total|totaal|totale|total)"
+)
+# "kr" says nothing about which krone it is; the invoice's country does.
+_KRONE_COUNTRIES = (("NOK", r"norge|norway"), ("SEK", r"sverige|sweden"), ("DKK", r"danmark|denmark"))
 
 # Grand-total lines on Tesla invoices, localized, e.g.
 # "Gesamtbetrag (EUR) 9.99", "Total amount (EUR) 4.30", "Total due: EUR 1.234,56"
 _TOTAL_RE = re.compile(
-    rf"(?i:gesamtbetrag|total\s+amount|amount\s+due|total\s+due|grand\s+total"
-    rf"|importe\s+total|montant\s+total|totaal|totale|total)"
-    rf"\s*:?\s*\(?\s*(?P<currency>{_CURRENCY_RE})\s*\)?\s*(?P<amount>{_AMOUNT_RE})"
+    rf"{_TOTAL_WORDS_RE}\s*:?\s*(?:\(?\s*(?P<currency>{_CURRENCY_RE})\s*\)?\s*(?P<amount>{_AMOUNT_RE})"
+    rf"|(?P<amount_first>{_AMOUNT_RE})\s*(?P<currency_last>{_CURRENCY_RE}))"
 )
 
 # Fallback: any amount directly next to a currency marker.
@@ -37,10 +53,6 @@ _CURRENCY_AMOUNT_RE = re.compile(
     rf"(?:(?P<currency1>{_CURRENCY_RE})\s*(?P<amount1>{_AMOUNT_RE}))"
     rf"|(?:(?P<amount2>{_AMOUNT_RE})\s*(?P<currency2>{_CURRENCY_RE}))"
 )
-
-# Three-letter words the fallback must not mistake for a currency code
-# (e.g. "VAT 20.00" on English invoices).
-_NON_CURRENCY_WORDS = {"VAT", "TAX", "QTY", "NET"}
 
 # The invoice date as printed on the PDF, in the languages Tesla invoices
 # come in: the first date after the label. Some layouts are tables, where
@@ -55,11 +67,59 @@ _INVOICE_DATE_RE = re.compile(
 _PLACEHOLDER_YEAR = 2000
 
 
+# A stored invoice's name: type, VIN (or operator), date, rest
+_STORED_NAME_RE = re.compile(
+    r"^tesla_(?P<type>charging|subscription)_invoice_(?P<owner>[A-Z0-9]+)_(?P<date>\d{4}-\d{2}-\d{2})(?P<rest>.*)$"
+)
+_VIN_LENGTH = 17
+# Sessions are sorted by their start but filed by their end; far more than any
+# charging session lasts.
+_SESSION_MARGIN = timedelta(days=7)
+
+
+@dataclass
+class SyncReport:
+    """What a sync of one account could not do."""
+
+    failed_invoices: int = 0
+    # Checks that failed as a whole (e.g. one car's subscriptions)
+    errors: list[str] = field(default_factory=list)
+    # Checks that worked. With none, nothing is known to be up to date.
+    completed_checks: int = 0
+
+
+def metadata_from_filename(name: str) -> dict:
+    """What a stored invoice's file name tells about it, for a PDF whose
+    metadata file is gone; {} for files this app did not name."""
+    match = _STORED_NAME_RE.match(Path(name).stem)
+    if not match:
+        return {}
+    owner = match["owner"]
+    return {
+        "type": match["type"],
+        "vin": owner if len(owner) == _VIN_LENGTH else "",
+        "date": f"{match['date']}T00:00:00",
+        "filename": name,
+    }
+
+
+def _instant(value: Any) -> datetime | None:
+    """A timestamp independent of the time zone it was written in."""
+    try:
+        return datetime.fromisoformat(str(value)).astimezone(UTC)
+    except (ValueError, OverflowError):
+        return None
+
+
 class InvoiceDownloader:
     def __init__(self, config: Config, client: TeslaAPIClient, account_id: str = DEFAULT_ID):
         self.config = config
         self.client = client
         self.account_id = account_id
+        # Called with (done, total) while a sync works through its invoices.
+        self.on_progress: Callable[[int, int], None] | None = None
+        self._done = self._total = 0
+        self._stored: dict[tuple, str] | None = None
 
     def _owned_elsewhere(self, existing: dict) -> bool:
         """The first account to save an invoice keeps it: a car visible to two
@@ -102,8 +162,21 @@ class InvoiceDownloader:
         """
         storage.update_json(path, metadata)
 
-    def download_invoices(self, months: list[datetime] | None = None) -> None:
-        """Download invoices for the given months, or all invoices if ``months`` is None."""
+    def _progress(self, done: int = 0, total: int = 0) -> None:
+        self._done += done
+        self._total += total
+        if self.on_progress:
+            self.on_progress(self._done, self._total)
+
+    def download_invoices(self, months: list[datetime] | None = None) -> SyncReport:
+        """Download invoices for the given months, or all invoices if
+        ``months`` is None. A check that fails (one car, one invoice type) is
+        reported and does not stop the others; only a failed login or vehicle
+        list raises, because then nothing else can work."""
+        report = SyncReport()
+        self._done = self._total = 0
+        self._stored = None
+        since = min(months) - _SESSION_MARGIN if months else None
         month_set = self._month_set(months)
         date_str = (
             "all months" if month_set is None else ", ".join(sorted(f"{y}-{m:02d}" for y, m in month_set))
@@ -121,7 +194,34 @@ class InvoiceDownloader:
         self.config.invoice_path.mkdir(parents=True, exist_ok=True)
         vehicles = self.client.get_vehicles()
 
-        failures = 0
+        def check(what: str, run: Callable[[], int]) -> bool:
+            try:
+                report.failed_invoices += run()
+            except TeslaAuthError:
+                raise
+            except Exception as e:
+                logger.error(f"Checking {what} failed: {e}")
+                report.errors.append(f"{what}: {e}")
+                return False
+            report.completed_checks += 1
+            return True
+
+        # vin=None is the account-wide history
+        def charging(vin: str | None, name: str, skip: frozenset[str] = frozenset()) -> int:
+            # Only passed on when it limits something
+            window = {"since": since} if since else {}
+            sessions = self._extract_charging_sessions(self.client.get_charging_history(vin, **window))
+            if vin:
+                return self._save_charging_invoices(sessions, month_set, vin, name)
+            return self._save_account_wide(sessions, month_set, skip)
+
+        def subscriptions(vin: str, name: str) -> int:
+            answer = self.client.get_subscription_invoices(vin)
+            if not isinstance(answer, dict):
+                raise api.TeslaAPIError(f"unexpected answer of type {type(answer).__name__}")
+            return self._save_subscription_invoices(answer.get("data") or [], month_set, vin, name)
+
+        checked_vins = set()
         for vin, vehicle in vehicles.items():
             display_name = vehicle.get("display_name") or ""
             # Logs may be pasted into public bug reports; never log the full
@@ -130,30 +230,80 @@ class InvoiceDownloader:
 
             if self.config.enable_charging_invoice:
                 logger.info(f"Checking vehicle '{label}' for new charging invoices")
-                charging_data = self.client.get_charging_history(vin)
-                charging_sessions = self._extract_charging_sessions(charging_data)
-                failures += self._save_charging_invoices(charging_sessions, month_set, vin, display_name)
+                if check(f"charging invoices of '{label}'", lambda v=vin, n=display_name: charging(v, n)):
+                    checked_vins.add(vin)
 
             if self.config.enable_subscription_invoice:
                 logger.info(f"Checking vehicle '{label}' for new subscription invoices")
-                sub_data = self.client.get_subscription_invoices(vin)
-                failures += self._save_subscription_invoices(sub_data.get("data", []), month_set, vin, display_name)
+                check(f"subscription invoices of '{label}'", lambda v=vin, n=display_name: subscriptions(v, n))
 
         if self.config.enable_charging_invoice:
             # Sessions on other networks (e.g. IONITY, billed by Tesla) carry
-            # no VIN, so the per-vehicle queries above never return them.
-            logger.info("Checking for charging invoices from other networks")
-            # With vin=None, _save_charging_invoices skips every session that
-            # has a VIN: those were saved per vehicle above.
-            all_sessions = self._extract_charging_sessions(self.client.get_charging_history(None))
-            failures += self._save_charging_invoices(all_sessions, month_set, None, "")
+            # no VIN, and cars that left the account (sold, lease returned)
+            # are not in the vehicle list: the per-vehicle queries above
+            # return neither.
+            logger.info("Checking for charging invoices from other networks and former vehicles")
+            check(
+                "charging invoices from other networks and former vehicles",
+                lambda: charging(None, "", frozenset(checked_vins)),
+            )
 
-        if failures:
+        if report.failed_invoices or report.errors:
             logger.warning(
-                f"Invoice sync finished, but {failures} download(s) failed; they will be retried on the next sync"
+                f"Invoice sync finished, but {report.failed_invoices} download(s) and {len(report.errors)} "
+                "check(s) failed; they will be retried on the next sync"
             )
         else:
             logger.info("Invoice sync finished")
+        return report
+
+    def _save_account_wide(
+        self, sessions: list[dict], months: set[tuple[int, int]] | None, checked_vins: frozenset[str]
+    ) -> int:
+        """Save what the per-vehicle queries did not cover, each session under
+        its own VIN."""
+        by_vin: dict[str | None, list[dict]] = {}
+        for session in sessions:
+            vin = session.get("vin") or None
+            if vin not in checked_vins:
+                by_vin.setdefault(vin, []).append(session)
+        names = self._stored_vehicle_names() if any(by_vin) else {}
+        return sum(
+            self._save_charging_invoices(group, months, vin, names.get(vin or "", "")) for vin, group in by_vin.items()
+        )
+
+    def _stored_vehicle_names(self) -> dict[str, str]:
+        """VIN -> name from earlier invoices: Tesla no longer names a car that
+        left the account."""
+        return {
+            meta["vin"]: meta["vehicle_name"]
+            for meta in map(storage.read_json_cached, storage.sidecars(self.config.invoice_path))
+            if meta.get("vin") and meta.get("vehicle_name")
+        }
+
+    @staticmethod
+    def _document_keys(meta: dict) -> list[tuple]:
+        """What identifies a charging document whatever date its file name
+        carries: that date is local, so it changes with the time zone."""
+        name = _STORED_NAME_RE.match(Path(str(meta.get("filename") or "")).stem)
+        if meta.get("type") != "charging" or not name:
+            return []
+        keys: list[tuple] = []
+        if instant := _instant(meta.get("date")):
+            keys.append((name["owner"], name["rest"], instant))
+        if meta.get("charge_session_id"):
+            keys.append((name["owner"], name["rest"], str(meta["charge_session_id"])))
+        return keys
+
+    def _stored_name(self, metadata: dict) -> str | None:
+        """The file name an invoice is already stored under, if any."""
+        if self._stored is None:
+            self._stored = {}
+            metas = [storage.read_json_cached(p) for p in sorted(storage.sidecars(self.config.invoice_path))]
+            for meta in [*metas, *deletions.metadata(self.config.invoice_path)]:
+                for key in self._document_keys(meta):
+                    self._stored.setdefault(key, meta["filename"])
+        return next((self._stored[k] for k in self._document_keys(metadata) if k in self._stored), None)
 
     @staticmethod
     def _extract_charging_sessions(charging_payload: Any) -> list[dict]:
@@ -187,6 +337,7 @@ class InvoiceDownloader:
         """Returns the number of invoices that failed; one bad session or
         invoice must not abort the sync for everything else."""
         failures = 0
+        wanted: list[tuple[dict, dict, datetime]] = []
         for session in charging_sessions:
             try:
                 session_vin = session.get("vin")
@@ -206,21 +357,22 @@ class InvoiceDownloader:
                 session_dt = self._as_local(datetime.fromisoformat(session_date))
                 if not self._is_desired_date(session_dt, months):
                     continue
-                invoices = session.get("invoices") or []
+                wanted.extend((session, invoice, session_dt) for invoice in session.get("invoices") or [])
             except Exception as e:
                 logger.error(f"Failed to process charging session {session.get('chargeSessionId')}: {e}")
                 failures += 1
-                continue
 
-            for invoice in invoices:
-                try:
-                    self._save_one_charging_invoice(session, invoice, session_dt, vin, vehicle_name)
-                except Exception as e:
-                    logger.error(
-                        f"Failed to save charging invoice {invoice.get('fileName')} "
-                        f"(session {session.get('chargeSessionId')}): {e}"
-                    )
-                    failures += 1
+        self._progress(total=len(wanted))
+        for session, invoice, session_dt in wanted:
+            try:
+                self._save_one_charging_invoice(session, invoice, session_dt, vin, vehicle_name)
+            except Exception as e:
+                logger.error(
+                    f"Failed to save charging invoice {invoice.get('fileName')} "
+                    f"(session {session.get('chargeSessionId')}): {e}"
+                )
+                failures += 1
+            self._progress(done=1)
         return failures
 
     def _save_one_charging_invoice(
@@ -246,6 +398,20 @@ class InvoiceDownloader:
         if legacy_pdf != local_pdf_path:
             self._adopt_legacy(legacy_pdf, local_pdf_path)
             self._adopt_legacy(legacy_pdf.with_suffix(".json"), local_json_path)
+        session_id = str(session.get("chargeSessionId") or "")
+        if not local_json_path.exists():
+            # Stored under another date? The time zone may have changed since.
+            identity = {
+                "type": "charging", "filename": base_name, "date": session_dt.isoformat(),
+                "charge_session_id": session_id,
+            }
+            stored_name = self._stored_name(identity)
+            if stored_name:
+                base_name = Path(stored_name).with_suffix(".pdf").name
+                local_pdf_path = self.config.invoice_path / base_name
+                local_json_path = local_pdf_path.with_suffix(".json")
+        if deletions.is_blocked(self.config.invoice_path, base_name):
+            return
         existing_meta = storage.read_json(local_json_path)
         if self._owned_elsewhere(existing_meta):
             return
@@ -253,6 +419,7 @@ class InvoiceDownloader:
         # Save session data even if the PDF exists, to keep analytics populated
         metadata = {
             **self._ownership(existing_meta),
+            **({} if existing_meta else deletions.email_state(self.config.invoice_path, base_name)),
             "type": "charging",
             "meta_version": METADATA_VERSION,
             "vin": vin or "",
@@ -262,19 +429,37 @@ class InvoiceDownloader:
             "country": country_code,
             **self._charging_fee_metadata(session),
             "site_name": session.get("siteLocationName", ""),
+            "charge_session_id": session_id,
         }
         self._write_metadata(local_json_path, metadata)
+        self._save_raw(local_pdf_path, session, invoice)
 
         if local_pdf_path.exists():
             logger.debug(f"Invoice {filename} already saved")
-            return
+        else:
+            # Log the Tesla-side file name only: the local name contains the VIN,
+            # and logs may be pasted into public bug reports.
+            logger.info(f"Downloading new charging invoice {filename}")
+            content = self.client.get_charging_invoice(invoice_id, vin)
+            storage.write_bytes_atomic(local_pdf_path, content)
+            deletions.forget(self.config.invoice_path, base_name)
+            logger.debug(f"Saved '{redact_vin(local_pdf_path)}'")
 
-        # Log the Tesla-side file name only: the local name contains the VIN,
-        # and logs may be pasted into public bug reports.
-        logger.info(f"Downloading new charging invoice {filename}")
-        content = self.client.get_charging_invoice(invoice_id, vin)
-        storage.write_bytes_atomic(local_pdf_path, content)
-        logger.debug(f"Saved '{redact_vin(local_pdf_path)}'")
+        if "document_type" not in existing_meta:
+            document_type = self.document_type_from_pdf(local_pdf_path.read_bytes())
+            self._write_metadata(local_json_path, {"document_type": document_type})
+
+    @staticmethod
+    def _save_raw(pdf_path: Path, session: dict, invoice: dict) -> None:
+        """Keep what Tesla reported about this document, for bug reports. A
+        diagnostic aid only: failing to write it must not cost the invoice."""
+        path = storage.raw_path(pdf_path)
+        raw = documents.mask_private({"document": invoice, "session": session})
+        try:
+            if storage.read_json(path) != raw:  # spares flash storage
+                storage.write_json_atomic(path, raw)
+        except OSError as e:
+            logger.warning(f"Could not save {redact_vin(path.name)}: {e}")
 
     @staticmethod
     def _adopt_legacy(old: Path, new: Path) -> None:
@@ -303,7 +488,10 @@ class InvoiceDownloader:
 
         A session carries one fee entry per fee type (CHARGING, PARKING, ...),
         each with its own usage and totals. Energy figures only make sense for
-        the CHARGING fee (uom kWh); costs are summed over all fee types.
+        the CHARGING fee, and only where Tesla bills by energy (uom kWh; some
+        regions are billed by the minute). Costs are summed over all fee
+        types; ``charging_cost`` leaves out idle and parking fees and is what
+        the price per kWh is based on.
         """
         fees = session.get("fees") or []
         if isinstance(fees, dict):  # old REST shape, kept as fallback
@@ -317,10 +505,13 @@ class InvoiceDownloader:
             }
 
         charging_fees = [f for f in fees if f.get("feeType") == "CHARGING"]
+        # No unit given: kWh, as everywhere before the unit was checked
+        energy_fees = [f for f in charging_fees if str(f.get("uom") or "kwh").lower() == "kwh"]
         return {
-            "energy_kwh": sum(f.get("usageBase") or 0 for f in charging_fees),
-            "total_tier1_kwh": sum(f.get("usageTier1") or 0 for f in charging_fees),
-            "total_tier2_kwh": sum(f.get("usageTier2") or 0 for f in charging_fees),
+            "energy_kwh": sum(f.get("usageBase") or 0 for f in energy_fees),
+            "charging_cost": sum(f.get("totalDue") or 0 for f in charging_fees),
+            "total_tier1_kwh": sum(f.get("usageTier1") or 0 for f in energy_fees),
+            "total_tier2_kwh": sum(f.get("usageTier2") or 0 for f in energy_fees),
             "total_base_cost": sum(f.get("totalBase") or 0 for f in charging_fees),
             "total_cost": sum(f.get("totalDue") or 0 for f in fees),
             "currency": next((f.get("currencyCode") for f in fees if f.get("currencyCode")), ""),
@@ -337,7 +528,7 @@ class InvoiceDownloader:
 
     @staticmethod
     def _parse_currency_amount(amount_text: str) -> float:
-        cleaned = amount_text.replace(" ", "")
+        cleaned = re.sub(r"[\s'\u2019]", "", amount_text)
         if not cleaned:
             return 0.0
 
@@ -363,17 +554,27 @@ class InvoiceDownloader:
     @staticmethod
     def _normalize_currency(currency: str) -> str:
         normalized = (currency or "").strip().upper()
-        mapping = {"€": "EUR", "$": "USD", "US$": "USD", "£": "GBP"}
+        mapping = {"€": "EUR", "$": "USD", "US$": "USD", "£": "GBP", "ZŁ": "PLN", "KČ": "CZK"}
         return mapping.get(normalized, normalized)
 
     @staticmethod
-    def _pdf_text(pdf_bytes: bytes) -> str:
+    def _pdf_text(pdf_bytes: bytes, max_pages: int | None = None) -> str:
         import io
 
         import pypdf
 
         reader = pypdf.PdfReader(io.BytesIO(pdf_bytes))
-        return "\n".join(page.extract_text() or "" for page in reader.pages)
+        return "\n".join(page.extract_text() or "" for page in reader.pages[:max_pages])
+
+    @staticmethod
+    def document_type_from_pdf(pdf_bytes: bytes) -> str:
+        """Whether a charging PDF is the invoice or an internal document; an
+        unreadable PDF counts as an invoice."""
+        try:
+            return documents.classify(InvoiceDownloader._pdf_text(pdf_bytes, max_pages=1))
+        except Exception as e:
+            logger.warning(f"Could not read the document type from a PDF: {e}")
+            return documents.INVOICE
 
     @staticmethod
     def extract_date_from_pdf(pdf_bytes: bytes, currency: str = "") -> datetime | None:
@@ -412,9 +613,10 @@ class InvoiceDownloader:
             # the gross grand total is the largest of them (by magnitude).
             amounts: list[tuple[float, str]] = []
             for match in _TOTAL_RE.finditer(text):
-                amount = InvoiceDownloader._parse_currency_amount(match.group("amount"))
+                amount = InvoiceDownloader._parse_currency_amount(match["amount"] or match["amount_first"])
+                currency = InvoiceDownloader._normalize_currency(match["currency"] or match["currency_last"])
                 if amount:
-                    amounts.append((amount, InvoiceDownloader._normalize_currency(match.group("currency"))))
+                    amounts.append((amount, currency))
 
             if not amounts:
                 # No recognizable total line: fall back to the largest
@@ -423,8 +625,6 @@ class InvoiceDownloader:
                     currency = InvoiceDownloader._normalize_currency(
                         match.group("currency1") or match.group("currency2") or ""
                     )
-                    if currency in _NON_CURRENCY_WORDS:
-                        continue
                     amount = InvoiceDownloader._parse_currency_amount(
                         match.group("amount1") or match.group("amount2") or ""
                     )
@@ -432,7 +632,14 @@ class InvoiceDownloader:
                         amounts.append((amount, currency))
 
             if amounts:
-                return max(amounts, key=lambda x: abs(x[0]))
+                amount, currency = max(amounts, key=lambda x: abs(x[0]))
+                if currency == "KR":
+                    currency = next(
+                        (code for code, names in _KRONE_COUNTRIES if re.search(names, text, re.IGNORECASE)), ""
+                    )
+                    if not currency:
+                        return 0.0, ""  # unknown beats a guess
+                return amount, currency
         except Exception as e:
             logger.error(f"Failed to extract cost from PDF: {e}")
         return 0.0, ""
@@ -452,7 +659,10 @@ class InvoiceDownloader:
         pdf_path = self.config.invoice_path / f"{stem}.pdf"
         json_path = pdf_path.with_suffix(".json")
         existing = self._read_json(json_path)
-        claimed_id = str(existing.get("invoice_id") or "")
+        # A deleted invoice keeps its name, or another one of the same day
+        # would take it over together with the "do not download" mark.
+        claimed = existing or deletions.entry(self.config.invoice_path, pdf_path.name)
+        claimed_id = str(claimed.get("invoice_id") or "")
         if invoice_id and claimed_id and claimed_id != invoice_id:
             safe_id = re.sub(r"[^A-Za-z0-9_-]", "", invoice_id)[:24]
             pdf_path = self.config.invoice_path / f"{stem}_{safe_id}.pdf"
@@ -470,12 +680,14 @@ class InvoiceDownloader:
         """Returns the number of invoices that failed; one bad invoice must
         not abort the sync for everything else."""
         failures = 0
+        self._progress(total=len(subscription_invoices))
         for invoice in subscription_invoices:
             try:
                 self._save_one_subscription_invoice(invoice, months, vin, vehicle_name)
             except Exception as e:
                 logger.error(f"Failed to save subscription invoice {invoice.get('InvoiceId')}: {e}")
                 failures += 1
+            self._progress(done=1)
         return failures
 
     def _save_one_subscription_invoice(
@@ -496,6 +708,8 @@ class InvoiceDownloader:
         credit_suffix = "_creditnote" if is_credit_note else ""
         stem = f"tesla_subscription_invoice_{vin}_{invoice_dt.strftime('%Y-%m-%d')}{credit_suffix}"
         local_pdf_path, local_json_path, existing_meta = self._subscription_paths(stem, invoice_id)
+        if deletions.is_blocked(self.config.invoice_path, local_pdf_path.name):
+            return
         if self._owned_elsewhere(existing_meta):
             return
 
@@ -540,6 +754,7 @@ class InvoiceDownloader:
 
         metadata = {
             **self._ownership(existing_meta),
+            **({} if existing_meta else deletions.email_state(self.config.invoice_path, local_pdf_path.name)),
             "type": "subscription",
             "meta_version": METADATA_VERSION,
             "vin": vin,
@@ -556,3 +771,4 @@ class InvoiceDownloader:
             "is_credit_note": is_credit_note,
         }
         self._write_metadata(local_json_path, metadata)
+        deletions.forget(self.config.invoice_path, local_pdf_path.name)

@@ -1,9 +1,24 @@
 import json
+import logging
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
+logger = logging.getLogger(__name__)
+
 HA_OPTIONS_PATH = Path("/data/options.json")
+
+# The example values earlier versions shipped as defaults. Left untouched they
+# mean "not set up", not a mail server to try.
+_EXAMPLE_MAIL_SERVERS = {"mailserver.example.com", "mail.example.com"}
+
+EMAIL_SECURITY_MODES = ("auto", "starttls", "tls", "none")
+
+
+# Minutes. Invoices appear hours after charging and Tesla's gateway dislikes
+# frequent requests, so checking more often gains nothing.
+DEFAULT_POLLING_INTERVAL = 60
 
 
 class ConfigurationError(Exception):
@@ -17,6 +32,34 @@ def _to_int(value: object, name: str) -> int:
         return int(value)  # type: ignore[call-overload]
     except (TypeError, ValueError):
         raise ConfigurationError(f"{name} must be a number, got {value!r}") from None
+
+
+def _to_bool(value: object, name: str, default: bool) -> bool:
+    """A misspelled switch must not silently mean "off"."""
+    if isinstance(value, bool):
+        return value
+    text = str(value if value is not None else "").strip().lower()
+    if not text:
+        return default
+    if text in ("true", "1", "yes", "on"):
+        return True
+    if text in ("false", "0", "no", "off"):
+        return False
+    raise ConfigurationError(f"{name} must be true or false, got {value!r}")
+
+
+def _email_switch(enabled: bool, server: str) -> tuple[bool, str]:
+    """``(enable_email_export, email_server)`` with the shipped example values
+    treated as not configured. Only a warning: the downloads of an existing
+    installation must not stop because of them."""
+    if server.strip().lower() not in _EXAMPLE_MAIL_SERVERS:
+        return enabled, server.strip()
+    if enabled:
+        logger.warning(
+            f"The email export is enabled, but the mail server is still the example value {server!r} — "
+            "no emails are sent until it is set"
+        )
+    return False, ""
 
 
 def _normalize_language(value: str) -> str:
@@ -56,6 +99,21 @@ class Config:
     email_server_port: int = 587
     email_user: str = ""
     email_pass: str = ""
+    # auto: TLS on port 465, STARTTLS on every other port. "none" is for a
+    # relay in the local network that offers no encryption.
+    email_security: str = "auto"
+    # Where to report that syncing stopped working (standalone; the HA app
+    # uses a Home Assistant notification). Empty: nowhere. Not the invoice
+    # recipient by default, which may well be an accounting department.
+    alert_email_to: str = ""
+
+    # Home Assistant sensors (HA app only)
+    publish_entities: bool = False
+    entity_prefix: str = "tesla_invoices"
+
+    # Host names the web UI may be opened under besides IP addresses and
+    # local names; "*" allows all. See access.py.
+    allowed_hosts: tuple[str, ...] = ()
 
     # Optional login for the standalone web UI (BASIC_AUTH_USER/_PASS).
     # The HA app never sets these: ingress already authenticates.
@@ -68,6 +126,14 @@ class Config:
         if self.enable_email_export and not (self.email_server and self.email_from and self.email_to):
             raise ConfigurationError(
                 "enable_email_export is set, but email settings (from/to/mailserver) are incomplete"
+            )
+        if self.email_security not in EMAIL_SECURITY_MODES:
+            raise ConfigurationError(
+                f"The email security must be one of {', '.join(EMAIL_SECURITY_MODES)}, got {self.email_security!r}"
+            )
+        if not re.fullmatch(r"[a-z0-9]+(?:_[a-z0-9]+)*", self.entity_prefix):
+            raise ConfigurationError(
+                f"entity_prefix may only contain a-z, 0-9 and single underscores, got {self.entity_prefix!r}"
             )
         if bool(self.basic_auth_user) != bool(self.basic_auth_pass):
             raise ConfigurationError("BASIC_AUTH_USER and BASIC_AUTH_PASS must be set together")
@@ -83,19 +149,29 @@ class Config:
             raise ConfigurationError(f"HA options file {options_path} is not valid JSON: {e}") from e
 
         email_opts = options.get("email") or {}
+        enable_email_export, email_server = _email_switch(
+            _to_bool(options.get("enable_email_export"), "enable_email_export", False),
+            email_opts.get("mailserver") or "",
+        )
 
         return cls(
             homeassistant=True,
             refresh_token_path=Path("/data/refresh_token.txt"),
             access_token_path=Path("/data/access_token.txt"),
             invoice_path=Path("/data/invoices/"),
-            enable_email_export=options.get("enable_email_export", False),
-            enable_charging_invoice=options.get("enable_charging_invoice", True),
-            enable_subscription_invoice=options.get("enable_subscription_invoice", True),
-            polling_interval=_to_int(options.get("polling_interval", 15), "polling_interval"),
+            enable_email_export=enable_email_export,
+            enable_charging_invoice=_to_bool(
+                options.get("enable_charging_invoice"), "enable_charging_invoice", True
+            ),
+            enable_subscription_invoice=_to_bool(
+                options.get("enable_subscription_invoice"), "enable_subscription_invoice", True
+            ),
+            polling_interval=_to_int(options.get("polling_interval") or DEFAULT_POLLING_INTERVAL, "polling_interval"),
             default_currency=(options.get("default_currency") or "").strip().upper(),
             language=_normalize_language(os.environ.get("LANGUAGE", "")),
             env_refresh_token=options.get("refresh_token", ""),
+            publish_entities=_to_bool(options.get("publish_entities"), "publish_entities", True),
+            entity_prefix=options.get("entity_prefix") or "tesla_invoices",
             # The HA app intentionally has no access_token option: the refresh
             # token is all that's needed (access tokens are obtained/rotated
             # automatically and persisted in /data). Only the standalone
@@ -103,14 +179,19 @@ class Config:
             env_access_token="",
             email_from=email_opts.get("from") or "",
             email_to=email_opts.get("to") or "",
-            email_server=email_opts.get("mailserver") or "",
+            email_server=email_server,
             email_server_port=_to_int(email_opts.get("port") or 587, "email.port"),
             email_user=email_opts.get("user") or "",
             email_pass=email_opts.get("password") or "",
+            email_security=(email_opts.get("security") or "auto").lower(),
         )
 
     @classmethod
     def from_env(cls) -> Config:
+        enable_email_export, email_server = _email_switch(
+            _to_bool(os.environ.get("ENABLE_EMAIL_EXPORT"), "ENABLE_EMAIL_EXPORT", False),
+            os.environ.get("EMAIL_SERVER", ""),
+        )
         return cls(
             homeassistant=False,
             refresh_token_path=Path(
@@ -120,20 +201,31 @@ class Config:
                 os.environ.get("ACCESS_TOKEN_PATH", "/opt/tesla-invoices/secrets/access_token.txt")
             ),
             invoice_path=Path(os.environ.get("INVOICE_PATH", "/opt/tesla-invoices/invoices/")),
-            enable_email_export=os.environ.get("ENABLE_EMAIL_EXPORT", "False").lower() == "true",
-            enable_charging_invoice=os.environ.get("ENABLE_CHARGING_INVOICE", "True").lower() == "true",
-            enable_subscription_invoice=os.environ.get("ENABLE_SUBSCRIPTION_INVOICE", "True").lower() == "true",
-            polling_interval=_to_int(os.environ.get("POLLING_INTERVAL", "15"), "POLLING_INTERVAL"),
+            enable_email_export=enable_email_export,
+            enable_charging_invoice=_to_bool(
+                os.environ.get("ENABLE_CHARGING_INVOICE"), "ENABLE_CHARGING_INVOICE", True
+            ),
+            enable_subscription_invoice=_to_bool(
+                os.environ.get("ENABLE_SUBSCRIPTION_INVOICE"), "ENABLE_SUBSCRIPTION_INVOICE", True
+            ),
+            polling_interval=_to_int(
+                os.environ.get("POLLING_INTERVAL") or DEFAULT_POLLING_INTERVAL, "POLLING_INTERVAL"
+            ),
             default_currency=os.environ.get("DEFAULT_CURRENCY", "").strip().upper(),
             language=_normalize_language(os.environ.get("LANGUAGE", "")),
             env_refresh_token=os.environ.get("REFRESH_TOKEN", ""),
             env_access_token=os.environ.get("ACCESS_TOKEN", ""),
             email_from=os.environ.get("EMAIL_FROM", ""),
             email_to=os.environ.get("EMAIL_TO", ""),
-            email_server=os.environ.get("EMAIL_SERVER", ""),
-            email_server_port=_to_int(os.environ.get("EMAIL_SERVER_PORT", "587"), "EMAIL_SERVER_PORT"),
+            email_server=email_server,
+            email_server_port=_to_int(os.environ.get("EMAIL_SERVER_PORT") or 587, "EMAIL_SERVER_PORT"),
             email_user=os.environ.get("EMAIL_USER", ""),
             email_pass=os.environ.get("EMAIL_PASS", ""),
+            email_security=(os.environ.get("EMAIL_SECURITY") or "auto").strip().lower(),
+            alert_email_to=os.environ.get("ALERT_EMAIL_TO", "").strip(),
+            allowed_hosts=tuple(
+                h.strip().lower() for h in os.environ.get("ALLOWED_HOSTS", "").split(",") if h.strip()
+            ),
             basic_auth_user=os.environ.get("BASIC_AUTH_USER", ""),
             basic_auth_pass=os.environ.get("BASIC_AUTH_PASS", ""),
         )

@@ -8,8 +8,10 @@ import os
 import random
 import re
 import secrets
+import time
 from contextlib import asynccontextmanager, suppress
 from datetime import date, datetime, timedelta
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -20,13 +22,14 @@ from pydantic import BaseModel
 from starlette.background import BackgroundTask
 from starlette.middleware.gzip import GZipMiddleware
 
-from app import auth, storage
+from app import access, auth, deletions, documents, entities, storage, upgrade
 from app.accounts import DEFAULT_ID, Account, AccountError, AccountRegistry, account_id_for_sub, clean_name
-from app.api import TeslaAPIClient, TeslaAuthError, TokenManager
+from app.alerts import FailureAlerts
+from app.api import TeslaAPIClient, TeslaAuthError, TeslaLoginRejected, TokenManager
 from app.config import Config
-from app.downloader import METADATA_VERSION, InvoiceDownloader
+from app.downloader import METADATA_VERSION, InvoiceDownloader, SyncReport, metadata_from_filename
 from app.emailer import EmailExporter
-from app.privacy import redact_vin
+from app.privacy import redact_vin, redact_vin_in_filename
 
 
 def _safe_file_entry(path: Path) -> dict[str, Any]:
@@ -36,24 +39,14 @@ def _safe_file_entry(path: Path) -> dict[str, Any]:
         return {}
 
     suffix = path.suffix.lower()
-    if suffix == ".json":
+    if path.name.endswith(storage.RAW_SUFFIX):
+        file_type = "raw"
+    elif suffix == ".json":
         file_type = "json"
     elif suffix == ".pdf":
         file_type = "pdf"
     else:
         file_type = "other"
-
-    preview = ""
-    try:
-        if file_type == "json":
-            # metadata sidecars are small; 2000 chars shows them completely
-            preview = path.read_text(encoding="utf-8")[:2000]
-        elif file_type == "pdf":
-            preview = f"PDF ({stat.st_size} bytes)"
-        else:
-            preview = path.read_text(encoding="utf-8", errors="ignore")[:400]
-    except Exception:
-        preview = ""
 
     return {
         "name": path.name,
@@ -61,8 +54,8 @@ def _safe_file_entry(path: Path) -> dict[str, Any]:
         "size": stat.st_size,
         # With UTC offset, so browsers in another time zone parse it correctly
         "modified": datetime.fromtimestamp(stat.st_mtime).astimezone().isoformat(timespec="seconds"),
-        "preview": preview,
     }
+
 
 logger = logging.getLogger(__name__)
 
@@ -95,13 +88,18 @@ def _init_accounts() -> None:
 
 _init_accounts()
 emailer = EmailExporter(config)
+alerts = FailureAlerts(config, emailer)
+
+# Set by the Dockerfile in release images
+APP_VERSION = os.environ.get("APP_VERSION") or "dev"
 
 # Serializes scheduled and manually triggered downloads.
 _sync_lock = asyncio.Lock()
 # The event loop only keeps weak references to tasks, so fire-and-forget
 # tasks could be garbage-collected mid-run; keep strong references here.
 _loop_task: asyncio.Task | None = None
-_manual_sync_task: asyncio.Task | None = None
+_entities_task: asyncio.Task | None = None
+_manual_sync_tasks: set[asyncio.Task] = set()
 _sync_state: dict[str, Any] = {
     "running": False,
     "last_kind": None,
@@ -110,7 +108,20 @@ _sync_state: dict[str, Any] = {
     "last_success": None,
     # account id -> "ok" or the error of that account's last sync
     "accounts": {},
+    # What the last sync could not do although it ran: what the dashboard
+    # shows next to (or instead of) a plain "ok"
+    "errors": [],
+    "failed_invoices": 0,
+    "failed_emails": 0,
+    # ids of the accounts Tesla no longer accepts the login of
+    "needs_login": [],
+    # {"done": n, "total": n} of the invoices being worked through
+    "progress": None,
 }
+
+
+SCHEDULED = "scheduled"
+UPGRADE = "after an update"
 
 
 def _current_and_previous_month() -> list[datetime]:
@@ -142,58 +153,158 @@ async def _run_sync(
     months: list[datetime] | None, kind: str, skip_email: bool = False, account_ids: list[str] | None = None
 ) -> None:
     async with _sync_lock:
-        _sync_state.update({"running": True, "last_kind": kind})
+        _sync_state.update({"running": True, "last_kind": kind, "progress": None})
         try:
             accounts = _accounts_to_sync(account_ids)
             errors = []
+            needs_login = []
+            failed_invoices = 0
+            synced = 0
             # One account failing (expired token, Tesla outage) must not keep
             # the others from syncing.
             for account in accounts:
+                several = len(registry.accounts()) > 1
+                account_downloader = _downloader_for(account)
+                account_downloader.on_progress = _set_progress
+                login_failed = False
                 try:
-                    await asyncio.to_thread(_downloader_for(account).download_invoices, months)
-                    _sync_state["accounts"][account.id] = "ok"
+                    report = await asyncio.to_thread(account_downloader.download_invoices, months) or SyncReport()
+                    account_errors = report.errors
+                    failed_invoices += report.failed_invoices
+                    synced += bool(report.completed_checks or not account_errors)
                 except Exception as e:
-                    who = f" for {_label(account)}" if len(registry.accounts()) > 1 else ""
-                    logger.error(f"Invoice sync ({kind}) failed{who}: {e}")
-                    _sync_state["accounts"][account.id] = str(e)
-                    errors.append(f"{_label(account)}: {e}" if who else str(e))
-            if len(errors) < len(accounts):
-                await asyncio.to_thread(emailer.send_pending, skip_email)
-            _sync_state["last_result"] = "; ".join(errors) or "ok"
-            # Any account that synced counts; the failed ones show in last_result.
-            if len(errors) < len(accounts):
+                    logger.error(f"Invoice sync ({kind}) failed{f' for {_label(account)}' if several else ''}: {e}")
+                    account_errors = [str(e)]
+                    login_failed = isinstance(e, TeslaLoginRejected)
+                if login_failed:
+                    needs_login.append(account.id)
+                account_error = "; ".join(account_errors)
+                _sync_state["accounts"][account.id] = account_error or "ok"
+                errors.extend(f"{_label(account)}: {e}" if several else e for e in account_errors)
+                # Not for a fresh install: that has no login that could stop working
+                if kind == SCHEDULED and account_downloader.client.token_manager.has_token():
+                    what = "the Tesla login no longer works" if login_failed else "syncing invoices keeps failing"
+                    who = f" ({_label(account)})" if several else ""
+                    await asyncio.to_thread(alerts.record, account.id, what + who, account_error, login_failed)
+            failed_emails = 0
+            if synced:
+                failed_emails = await asyncio.to_thread(emailer.send_pending, skip_email) or 0
+                if kind == SCHEDULED:
+                    problem = f"{failed_emails} invoice(s) could not be sent" if failed_emails else ""
+                    await asyncio.to_thread(alerts.record, "email", "emailing invoices keeps failing", problem)
+            # Accounts this sync did not cover (after connecting one) keep theirs
+            covered = {a.id for a in accounts}
+            needs_login += [i for i in _sync_state["needs_login"] if i not in covered]
+            _sync_state.update(
+                errors=errors, needs_login=needs_login, failed_invoices=failed_invoices, failed_emails=failed_emails
+            )
+            problems = list(errors)
+            if failed_invoices:
+                problems.append(f"{failed_invoices} invoice download(s) failed")
+            if failed_emails:
+                problems.append(f"{failed_emails} email(s) failed")
+            _sync_state["last_result"] = "; ".join(problems) or "ok"
+            if months is None and account_ids is None:
+                await asyncio.to_thread(upgrade.record, config.invoice_path, not errors and not failed_invoices)
+            # Any account that synced counts; what failed shows in last_result.
+            if synced:
                 _sync_state["last_success"] = _now_iso()
         except Exception as e:
             logger.error(f"Invoice sync ({kind}) failed: {e}")
-            _sync_state["last_result"] = str(e)
+            _sync_state.update(last_result=str(e), errors=[str(e)], failed_invoices=0, failed_emails=0)
         finally:
-            _sync_state.update({"running": False, "last_finished": _now_iso()})
+            _sync_state.update({"running": False, "last_finished": _now_iso(), "progress": None})
+            _entities_due.set()
+
+
+def _set_progress(done: int, total: int) -> None:
+    # Called from the sync's worker thread; replaced as a whole, so a reader
+    # never sees one number without the other.
+    _sync_state["progress"] = {"done": done, "total": total}
+
+
+def _start_sync(months: list[datetime] | None, kind: str, **options: Any) -> None:
+    task = asyncio.create_task(_run_sync(months, kind=kind, **options))
+    _manual_sync_tasks.add(task)
+    task.add_done_callback(_manual_sync_tasks.discard)
+
+
+async def _catch_up_after_update() -> None:
+    """The one-time full sync after an update (upgrade.py). It does not email
+    what it finds, which would be old invoices; new ones were just emailed by
+    the routine sync, so it waits if that did not work."""
+    if _sync_state["errors"] or _sync_state["failed_emails"]:
+        return
+    try:
+        due = await asyncio.to_thread(upgrade.is_due, config.invoice_path)
+    except Exception as e:
+        logger.error(f"Could not check whether older invoices need an update: {e}")
+        return
+    if due:
+        logger.info("The app was updated: refreshing the data of older invoices once")
+        await _run_sync(None, kind=UPGRADE, skip_email=True)
 
 
 async def _download_loop() -> None:
     logger.info(f"Automatic sync started: checking for new invoices every {config.polling_interval} minutes")
     while True:
-        await _run_sync(_current_and_previous_month(), kind="scheduled")
+        await _run_sync(_current_and_previous_month(), kind=SCHEDULED)
+        await _catch_up_after_update()
         # Jitter breaks the metronomic request cadence, which bot-mitigation
         # systems (Akamai fronts the Tesla APIs) score on.
         await asyncio.sleep(config.polling_interval * 60 + random.uniform(0, 60))
 
 
+_entities_due = asyncio.Event()
+_publisher = entities.Publisher()
+
+
+async def _entities_loop() -> None:
+    """Refresh the Home Assistant sensors after every sync, and regularly in
+    between: Home Assistant forgets them when it restarts, and a new month
+    starts at zero."""
+    while True:
+        _entities_due.clear()
+        try:
+            await asyncio.to_thread(_publish_entities)
+        except Exception as e:
+            logger.error(f"Updating the Home Assistant sensors failed: {e}")
+        with suppress(TimeoutError):
+            await asyncio.wait_for(_entities_due.wait(), entities.REFRESH_SECONDS)
+
+
+def _publish_entities() -> None:
+    metas = [m for m in map(storage.read_json_cached, storage.sidecars(config.invoice_path)) if m]
+    _publisher.publish(entities.build(
+        metas,
+        _sync_state,
+        _account_states(),
+        config.entity_prefix,
+        config.default_currency,
+        datetime.now().astimezone(),
+    ))
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    global _loop_task
+    global _loop_task, _entities_task
     config.invoice_path.mkdir(parents=True, exist_ok=True)
     _loop_task = asyncio.create_task(_download_loop())
+    if config.homeassistant and config.publish_entities:
+        _entities_task = asyncio.create_task(_entities_loop())
     try:
         yield
     finally:
-        _loop_task.cancel()
-        with suppress(asyncio.CancelledError):
-            await _loop_task
-        _loop_task = None
+        for task in filter(None, (_loop_task, _entities_task)):
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+        _loop_task = _entities_task = None
 
 
-app = FastAPI(title="Tesla Invoices", lifespan=lifespan)
+# No /docs and /openapi.json: they would describe every endpoint to anyone who
+# can reach the port. The README documents the API.
+app = FastAPI(title="Tesla Invoices", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 
 class CompressTextResponses:
@@ -266,8 +377,54 @@ async def enforce_basic_auth(request: Request, call_next):
     without credentials. The HA app never sets these options — ingress
     already authenticates."""
     if config.basic_auth_user and request.url.path != "/health":
-        if not _basic_auth_ok(request.headers.get("authorization", "")):
+        who = _client_address(request)
+        if login_throttle.is_locked(who):
+            return JSONResponse(
+                status_code=429,
+                content={"detail": "Too many failed logins — try again in a minute"},
+                headers={"Retry-After": str(login_throttle.LOCK_SECONDS)},
+            )
+        header = request.headers.get("authorization", "")
+        if not _basic_auth_ok(header):
+            # The browser's first request never carries a login: not a guess
+            if header:
+                logger.warning(f"Failed web login from {who} (attempt {login_throttle.failed(who)})")
             return Response(status_code=401, headers={"WWW-Authenticate": 'Basic realm="Tesla Invoices"'})
+        login_throttle.succeeded(who)
+    return await call_next(request)
+
+
+login_throttle = access.LoginThrottle()
+
+
+def _client_address(request: Request) -> str:
+    return request.client.host if request.client else ""
+
+
+# Wrapped around the login: requests from the wrong place get no login prompt.
+@app.middleware("http")
+async def enforce_origin(request: Request, call_next):
+    """In Home Assistant only ingress may connect: it authenticates the user,
+    a direct connection from another app would not. Standalone, the page must
+    be opened under a name that is this installation's own (access.py)."""
+    if config.homeassistant:
+        if not access.is_home_assistant_peer(_client_address(request)):
+            return JSONResponse(
+                status_code=403, content={"detail": "Only reachable through Home Assistant"}
+            )
+    elif request.url.path != "/health" and not config.basic_auth_user:
+        # With a login, a foreign page gets nowhere: the browser has no
+        # credentials for the attacker's domain.
+        host = request.headers.get("host", "")
+        if not access.is_allowed_host(host, config.allowed_hosts):
+            name = access.host_name(host)[:100]
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "detail": f"This app does not know the host name '{name}'. If it is yours, "
+                    f"set ALLOWED_HOSTS={name} (or set up a login) and restart the app."
+                },
+            )
     return await call_next(request)
 
 
@@ -307,6 +464,21 @@ async def cache_ui_files(request: Request, call_next):
     elif path in ("/", "/sw.js", "/manifest.webmanifest"):
         response.headers["Cache-Control"] = "no-cache"
     return response
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    for name, value in _security_headers().items():
+        response.headers.setdefault(name, value)
+    if response.headers.get("content-type") == "application/pdf":
+        response.headers["Content-Security-Policy"] = access.PDF_CONTENT_SECURITY_POLICY
+    return response
+
+
+@functools.cache
+def _security_headers() -> dict[str, str]:
+    return access.security_headers((STATIC_DIR / "index.html").read_text(encoding="utf-8"))
 
 
 # Added last, so it is the outermost layer and compresses every final response.
@@ -355,6 +527,19 @@ async def get_analytics() -> dict[str, Any]:
     return await asyncio.to_thread(_collect_analytics)
 
 
+def _account_states() -> list[dict[str, Any]]:
+    return [
+        {
+            "id": a.id,
+            "name": a.name,
+            "connected": _downloader_for(a).client.token_manager.has_token(),
+            "last_result": _sync_state["accounts"].get(a.id),
+            "needs_login": a.id in _sync_state["needs_login"],
+        }
+        for a in registry.accounts()
+    ]
+
+
 def _collect_analytics() -> dict[str, Any]:
     if not config.invoice_path.exists():
         return {"data": [], "summary": {}, "sync": _sync_state}
@@ -368,22 +553,35 @@ def _collect_analytics() -> dict[str, Any]:
     email_skipped_count = 0
 
     seen: set[Path] = set()
-    for json_file in config.invoice_path.glob("*.json"):
-        if json_file.name.startswith("."):
-            continue  # internal state files (e.g. the email export state)
+    pdfs = {p.name for p in config.invoice_path.glob("*.pdf")}
+    metas: list[tuple[Path, dict]] = []
+    for json_file in storage.sidecars(config.invoice_path):
         seen.add(json_file)
+        # Cached read: unchanged sidecars cost one stat() instead of an
+        # open+parse, which matters once years of invoices accumulate.
+        meta = storage.read_json_cached(json_file)
+        if meta:  # else: unreadable/corrupt sidecar (already logged)
+            metas.append((json_file, meta))
+    repeated = documents.repeated_filenames(m for _, m in metas)
+
+    for json_file, meta in metas:
         try:
-            # Cached read: unchanged sidecars cost one stat() instead of an
-            # open+parse, which matters once years of invoices accumulate.
-            meta = storage.read_json_cached(json_file)
-            if not meta:
-                continue  # unreadable/corrupt sidecar (already logged)
-            data.append(meta)
+            counts = meta.get("filename") not in repeated
+            # The PDF failed to download (it is retried): there is nothing to
+            # view, and its figures may be all there is
+            has_pdf = json_file.with_suffix(".pdf").name in pdfs
+            flags = {}
+            if not counts:
+                flags["counted_elsewhere"] = True  # listed, but in the totals already
+            if not has_pdf:
+                flags["pdf_missing"] = True
+            # A copy where needed: cached dicts are read-only
+            data.append({**meta, **flags} if flags else meta)
             cost = float(meta.get("total_cost", 0) or 0)
-            if cost:
+            if cost and counts:
                 currency = meta.get("currency") or ""
                 cost_by_currency[currency] = cost_by_currency.get(currency, 0.0) + cost
-            if meta.get("type") == "charging":
+            if meta.get("type") == "charging" and counts:
                 total_kwh += float(meta.get("energy_kwh", 0) or 0)
             vehicles.add(meta.get("vehicle_name") or meta.get("vin"))
             # Only count sidecars whose PDF still exists — the combined
@@ -391,7 +589,8 @@ def _collect_analytics() -> dict[str, Any]:
             if (
                 "email_skipped" in meta
                 and "email_sent" not in meta
-                and json_file.with_suffix(".pdf").exists()
+                and not documents.is_internal(meta)
+                and has_pdf
             ):
                 email_skipped_count += 1
         except Exception as e:
@@ -400,28 +599,14 @@ def _collect_analytics() -> dict[str, Any]:
 
     data.sort(key=lambda x: x.get("date", ""), reverse=True)
 
-    if config.default_currency and config.default_currency in cost_by_currency:
-        primary_currency = config.default_currency
-    else:
-        # Auto-detect: the currency carrying the largest share of the cost
-        # (by magnitude, so a currency holding only credit notes cannot win).
-        primary_currency = max(cost_by_currency, key=lambda c: abs(cost_by_currency[c]), default="")
-
-    accounts = [
-        {
-            "id": a.id,
-            "name": a.name,
-            "connected": _downloader_for(a).client.token_manager.has_token(),
-            "last_result": _sync_state["accounts"].get(a.id),
-        }
-        for a in registry.accounts()
-    ]
+    primary_currency = entities.main_currency(cost_by_currency, config.default_currency) if cost_by_currency else ""
+    accounts = _account_states()
     summary = {
         "cost_by_currency": {c: round(v, 2) for c, v in sorted(cost_by_currency.items())},
         "primary_currency": primary_currency,
         "total_kwh": round(total_kwh, 2),
         "vehicles": sorted(v for v in vehicles if v),
-        "invoice_count": len(data),
+        "invoice_count": sum(not documents.is_internal(m) for m in data),
         # Manual sending only needs mailserver+from, not the auto-export switch
         "email_configured": emailer.is_configured,
         # Pre-populates the recipient prompt of the manual Email button
@@ -433,6 +618,9 @@ def _collect_analytics() -> dict[str, Any]:
         # Default dashboard language (HA language or LANGUAGE env var);
         # empty lets the browser decide. The user's toggle choice wins.
         "language": config.language,
+        "version": APP_VERSION,
+        # Deleted with "do not download again"
+        "blocked_count": deletions.blocked_count(config.invoice_path),
         # Whether a Tesla token is configured; the UI shows the login flow
         # (and a setup banner) when this is false.
         "token_configured": any(a["connected"] for a in accounts),
@@ -456,7 +644,10 @@ async def list_debug_files() -> dict[str, Any]:
 def _invoice_date(path: Path) -> str:
     """Invoice date from the metadata sidecar (the PDF's mtime is just the
     download time, which says nothing about when the invoice is from)."""
-    sidecar = path if path.suffix == ".json" else path.with_suffix(".json")
+    if path.name.endswith(storage.RAW_SUFFIX):
+        sidecar = path.with_name(path.name.removesuffix(storage.RAW_SUFFIX) + ".json")
+    else:
+        sidecar = path if path.suffix == ".json" else path.with_suffix(".json")
     return str(storage.read_json_cached(sidecar).get("date") or "")
 
 
@@ -480,11 +671,30 @@ def _scan_files() -> dict[str, Any]:
     return {"path": str(invoice_dir), "files": files}
 
 
+@app.get("/api/files/{filename}/preview")
+async def preview_file(filename: str) -> dict[str, str]:
+    file_path = _resolve_invoice_file(filename, (".pdf", ".json"))
+    if file_path.suffix == ".pdf":
+        return {"preview": f"PDF ({file_path.stat().st_size} bytes)"}
+    # The raw data of a session can be long; its start is enough to look at
+    text = await asyncio.to_thread(file_path.read_text, encoding="utf-8", errors="replace")
+    return {"preview": text if len(text) <= PREVIEW_LENGTH else text[:PREVIEW_LENGTH] + "\n…"}
+
+
+PREVIEW_LENGTH = 20_000
+
+
+@app.post("/api/files/allow-deleted")
+async def allow_deleted() -> dict[str, Any]:
+    """Undo "do not download again" for every deleted invoice."""
+    return {"status": "ok", "allowed": await asyncio.to_thread(deletions.unblock_all, config.invoice_path)}
+
+
 @app.post("/api/files/rescan", status_code=200)
 async def rescan_pdfs() -> dict[str, Any]:
-    """Re-extract cost/currency from stored subscription PDFs with the current
-    parser logic. Charging figures come from the Tesla API, not the PDFs, so
-    those sidecars are refreshed by a normal sync instead."""
+    """Re-extract cost/currency from stored subscription PDFs, and the document
+    type from charging PDFs, with the current parser logic. Charging figures
+    come from the Tesla API, not the PDFs, so a normal sync refreshes those."""
     # Serialized against syncs via the same lock, so the rescan never reads a
     # PDF that is still being downloaded and never fights the downloader over
     # a sidecar. Refuse instead of queueing: a full sync can take minutes.
@@ -497,10 +707,7 @@ async def rescan_pdfs() -> dict[str, Any]:
 
 
 def _rescan_pdfs() -> dict[str, Any]:
-    import time
-
     updated = 0
-    skipped = 0
     for pdf_path in sorted(config.invoice_path.glob("*.pdf")):
         # PDF text extraction is pure Python and holds the GIL for most of
         # each file; this brief sleep hands the interpreter back to the event
@@ -509,9 +716,21 @@ def _rescan_pdfs() -> dict[str, Any]:
         time.sleep(0.01)
         json_path = pdf_path.with_suffix(".json")
         existing = storage.read_json(json_path)
+        # Without metadata, the file name still tells type, car and date
+        base = {} if existing.get("filename") else metadata_from_filename(pdf_path.name)
+        kind = existing.get("type") or base.get("type")
+        if not kind:
+            logger.warning(f"Rescan skipped {redact_vin(pdf_path.name)}: not an invoice this app downloaded")
+            continue
 
-        if existing.get("type") == "charging":
-            skipped += 1
+        if kind == "charging":
+            try:
+                document_type = downloader.document_type_from_pdf(pdf_path.read_bytes())
+            except OSError as exc:
+                logger.warning(f"Failed to rescan {redact_vin(pdf_path.name)}: {exc}")
+                continue
+            if storage.update_json(json_path, {**base, **existing, "document_type": document_type}):
+                updated += 1
             continue
 
         try:
@@ -530,46 +749,64 @@ def _rescan_pdfs() -> dict[str, Any]:
 
         if storage.update_json(
             json_path,
-            {"total_cost": total_cost, "currency": currency, "meta_version": METADATA_VERSION},
+            {**base, **existing, "total_cost": total_cost, "currency": currency, "meta_version": METADATA_VERSION},
         ):
             updated += 1
 
-    logger.info(f"PDF rescan finished: {updated} metadata file(s) updated, {skipped} charging file(s) skipped")
-    return {"status": "ok", "updated": updated, "skipped_charging": skipped}
+    logger.info(f"PDF rescan finished: {updated} metadata file(s) updated")
+    return {"status": "ok", "updated": updated}
 
 
 @app.post("/api/sync", status_code=202)
 async def trigger_sync(month: str = "all", skip_email: bool = False) -> dict[str, str]:
-    """Manually trigger a download: month=all|cur|prev|YYYY-MM.
+    """Manually trigger a download: month=all|recent|cur|prev|YYYY-MM, where
+    ``recent`` is what every scheduled sync checks (this and last month).
 
     ``skip_email=true`` marks the invoices found by this sync as skipped
     instead of emailing each one — meant for bulk/history syncs, where one
     mail per invoice would flood the recipient."""
-    global _manual_sync_task
-    # Also check the pending manual task: two rapid clicks would both pass the
-    # lock check (the first task may not have acquired the lock yet) and queue
-    # the same full sync twice.
-    if _sync_lock.locked() or (_manual_sync_task is not None and not _manual_sync_task.done()):
+    # Also check the pending manual tasks: two rapid clicks would both pass
+    # the lock check (the first task may not have acquired the lock yet) and
+    # queue the same full sync twice.
+    if _sync_lock.locked() or _manual_sync_tasks:
         raise HTTPException(status_code=409, detail="A sync is already running")
 
     if month == "all":
         months = None
+    elif month == "recent":
+        months = _current_and_previous_month()
     elif month in ("cur", "prev"):
         months = [_current_and_previous_month()[0 if month == "cur" else 1]]
     else:
         try:
             months = [datetime.strptime(month, "%Y-%m")]
         except ValueError:
-            raise HTTPException(status_code=422, detail="month must be all, cur, prev or YYYY-MM") from None
+            raise HTTPException(status_code=422, detail="month must be all, recent, cur, prev or YYYY-MM") from None
 
-    _manual_sync_task = asyncio.create_task(_run_sync(months, kind=f"manual ({month})", skip_email=skip_email))
+    _start_sync(months, f"manual ({month})", skip_email=skip_email)
     return {"status": "started", "month": month}
 
 
-# Holds the PKCE verifier + state (and which account the login is for)
-# between login/start and login/complete. One in-flight login at a time is
-# enough; lost on restart, in which case the user simply starts again.
-_pending_login: dict[str, Any] = {}
+@app.get("/api/sync")
+async def sync_status() -> dict[str, Any]:
+    """Only the sync state: cheap enough to poll while a sync runs."""
+    return _sync_state
+
+
+# Holds the PKCE verifier (and which account the login is for) between
+# login/start and login/complete, by the login's state: two open tabs must not
+# break each other. Lost on restart, in which case the user simply starts again.
+_pending_logins: dict[str, dict[str, Any]] = {}
+MAX_PENDING_LOGINS = 10
+PENDING_LOGIN_SECONDS = 3600
+
+
+def _forget_old_logins() -> None:
+    oldest = time.monotonic() - PENDING_LOGIN_SECONDS
+    for state in [s for s, login in _pending_logins.items() if login["started"] < oldest]:
+        del _pending_logins[state]
+    while len(_pending_logins) >= MAX_PENDING_LOGINS:
+        del _pending_logins[next(iter(_pending_logins))]
 
 
 class LoginTarget(BaseModel):
@@ -623,7 +860,6 @@ async def _connect(target: LoginTarget, exchange) -> dict[str, str]:
     adopt the result, and kick off a first sync for the account so the
     dashboard is not empty after connecting. A failed login leaves nothing
     behind — never an empty account, never a clobbered working token."""
-    global _manual_sync_task
     staged = registry.staging()
     token_manager = TokenManager(config, staged)
     try:
@@ -637,10 +873,8 @@ async def _connect(target: LoginTarget, exchange) -> dict[str, str]:
     finally:
         registry.discard(staged)
     logger.info(f"Tesla account connected: {_label(account)}")
-    if not _sync_lock.locked():
-        _manual_sync_task = asyncio.create_task(
-            _run_sync(_current_and_previous_month(), kind="after login", account_ids=[account.id])
-        )
+    # Waits for a sync that is running, which began without this login
+    _start_sync(_current_and_previous_month(), "after login", account_ids=[account.id])
     return {"status": "connected", "account": account.id}
 
 
@@ -652,8 +886,8 @@ async def auth_login_start(target: LoginTarget | None = None) -> dict[str, str]:
     target = _validated_target(target)
     verifier, challenge = auth.generate_pkce()
     state = secrets.token_urlsafe(16)
-    _pending_login.clear()
-    _pending_login.update({"verifier": verifier, "state": state, "target": target})
+    _forget_old_logins()
+    _pending_logins[state] = {"verifier": verifier, "target": target, "started": time.monotonic()}
     return {"url": auth.build_authorize_url(challenge, state)}
 
 
@@ -673,24 +907,25 @@ async def auth_login_complete(payload: CallbackRequest) -> dict[str, str]:
     if not code:
         raise HTTPException(status_code=422, detail="No authorization code found in the pasted address")
 
-    verifier = _pending_login.get("verifier")
-    expected_state = _pending_login.get("state")
-    if not verifier:
+    if not _pending_logins:
         raise HTTPException(status_code=409, detail="No login in progress — start the login again")
-    # state is only absent when the user pasted a bare code; when present it
-    # must match, which ties the callback to the login this server started.
-    if state and expected_state and state != expected_state:
+    # state is only absent when the user pasted a bare code, which can only
+    # belong to the latest login; when present it must be one of ours, which
+    # ties the callback to a login this server started.
+    state = state or next(reversed(_pending_logins))
+    login = _pending_logins.get(state)
+    if login is None:
         raise HTTPException(status_code=422, detail="Login state mismatch — start the login again")
 
     if payload.account is not None or payload.name is not None:
         target = _validated_target(LoginTarget(account=payload.account, name=payload.name))
     else:
-        target = _pending_login.get("target") or LoginTarget()
+        target = login["target"]
     result = await _connect(
         target,
-        lambda tm: tm.exchange_authorization_code(code, verifier),
+        lambda tm: tm.exchange_authorization_code(code, login["verifier"]),
     )
-    _pending_login.clear()
+    _pending_logins.pop(state, None)
     return result
 
 
@@ -748,6 +983,7 @@ async def remove_account(account_id: str) -> dict[str, str]:
         raise HTTPException(status_code=404, detail=str(e)) from e
     downloaders.pop(account_id, None)
     _sync_state["accounts"].pop(account_id, None)
+    _sync_state["needs_login"] = [i for i in _sync_state["needs_login"] if i != account_id]
     logger.info(f"Tesla account {account_id} removed")
     return {"status": "removed"}
 
@@ -767,19 +1003,51 @@ async def download_invoice(filename: str, inline: bool = False):
     """Serve an invoice; ``inline=true`` opens it in the browser instead of downloading."""
     file_path = _resolve_invoice_file(filename, (".pdf", ".json"))
     media_type = "application/pdf" if file_path.suffix == ".pdf" else "application/json"
+    # Raw API data is there to be attached to bug reports, so it is offered
+    # under a name without the full VIN.
+    is_raw = file_path.name.endswith(storage.RAW_SUFFIX)
     return FileResponse(
         path=file_path,
-        filename=file_path.name,
+        filename=redact_vin_in_filename(file_path.name) if is_raw else file_path.name,
         media_type=media_type,
         content_disposition_type="inline" if inline else "attachment",
     )
 
 
+@app.get("/api/invoices/{filename}/fees")
+async def invoice_fees(filename: str) -> dict[str, Any]:
+    """What Tesla charged for the session of a charging invoice, fee by fee.
+    Empty for subscriptions, and for invoices saved before the raw data was
+    kept (a full sync adds it)."""
+    raw_name = Path(filename).with_suffix(storage.RAW_SUFFIX).name
+    raw = storage.read_json_cached(config.invoice_path / raw_name) if filename.endswith(".pdf") else {}
+    session = raw.get("session")
+    fees = session.get("fees") if isinstance(session, dict) else None
+    return {
+        "fees": [
+            {
+                "type": fee.get("feeType") or "",
+                "quantity": fee.get("usageBase"),
+                "unit": fee.get("uom") or "",
+                "rate": fee.get("rateBase"),
+                "total": fee.get("totalDue"),
+                "currency": fee.get("currencyCode") or "",
+            }
+            for fee in (fees if isinstance(fees, list) else [])
+            if isinstance(fee, dict)
+        ]
+    }
+
+
 @app.delete("/api/files/{filename}")
-async def delete_file(filename: str) -> dict[str, Any]:
+async def delete_file(filename: str, block: bool = False) -> dict[str, Any]:
     """Delete a single stored file (PDF or metadata sidecar). A deleted PDF
-    is re-downloaded on the next sync as long as its invoice exists at Tesla."""
+    is re-downloaded on the next sync that covers it, unless ``block=true``."""
     file_path = _resolve_invoice_file(filename, (".pdf", ".json"))
+    if file_path.suffix == ".pdf":
+        # First: if this fails, nothing is deleted
+        meta = storage.read_json(file_path.with_suffix(".json")) or metadata_from_filename(file_path.name)
+        await asyncio.to_thread(deletions.remember, config.invoice_path, file_path.name, meta, block)
     file_path.unlink()
     # Deleting a PDF removes its sidecar too — an orphan sidecar would keep a
     # ghost row in the dashboard and CSV with no file behind it.
@@ -789,6 +1057,7 @@ async def delete_file(filename: str) -> dict[str, Any]:
         if sidecar.is_file():
             sidecar.unlink()
             sidecar_deleted = True
+        storage.raw_path(file_path).unlink(missing_ok=True)
     logger.info(f"Deleted {redact_vin(file_path.name)} via file browser (sidecar too: {sidecar_deleted})")
     return {"status": "deleted", "file": file_path.name, "sidecar_deleted": sidecar_deleted}
 
@@ -800,6 +1069,10 @@ class EmailRequest(BaseModel):
     to: str | None = None
 
 
+# Files being emailed right now: a second click would send the invoice twice.
+_sending: set[str] = set()
+
+
 def _validated_recipient(payload: EmailRequest | None) -> str:
     if not emailer.is_configured:
         raise HTTPException(status_code=400, detail="Email is not configured (from/mailserver missing)")
@@ -809,8 +1082,20 @@ def _validated_recipient(payload: EmailRequest | None) -> str:
     return recipient
 
 
-# NOTE: must be registered before /api/email/{filename}, or "send-skipped"
-# would be interpreted as a file name by the route below.
+# NOTE: the next three must be registered before /api/email/{filename}, or their
+# names would be interpreted as a file name by the route below.
+@app.post("/api/email/test")
+async def email_test(payload: EmailRequest | None = None) -> dict[str, str]:
+    """Send a test message, to find wrong mail settings before an invoice."""
+    recipient = _validated_recipient(payload)
+    try:
+        await asyncio.to_thread(emailer.send_test, recipient)
+    except Exception as e:
+        logger.error(f"Test email failed: {type(e).__name__}")
+        raise HTTPException(status_code=502, detail=f"Sending failed: {e}") from e
+    return {"status": "sent", "to": recipient}
+
+
 @app.post("/api/email/send-skipped")
 async def email_skipped_invoices(payload: EmailRequest | None = None) -> dict[str, Any]:
     """Send all invoices flagged ``email_skipped`` as a combined export
@@ -824,24 +1109,70 @@ async def email_skipped_invoices(payload: EmailRequest | None = None) -> dict[st
     return {"status": "sent", "to": recipient, **result}
 
 
+class SelectionEmailRequest(EmailRequest):
+    filenames: list[str]
+
+
+@app.post("/api/email/selection")
+async def email_selection(payload: SelectionEmailRequest) -> dict[str, Any]:
+    """Send several invoices together, batched into as few emails as fit."""
+    recipient = _validated_recipient(payload)
+    pdfs = [_resolve_invoice_file(name, (".pdf",)) for name in dict.fromkeys(payload.filenames)]
+    if not pdfs:
+        raise HTTPException(status_code=422, detail="No invoices selected")
+    if _sending.intersection(p.name for p in pdfs):
+        raise HTTPException(status_code=409, detail="One of these invoices is being sent already")
+    names = {p.name for p in pdfs}
+    _sending.update(names)
+    try:
+        result = await asyncio.to_thread(emailer.send_selection, pdfs, recipient)
+    except Exception as e:
+        logger.error(f"Emailing {len(pdfs)} selected invoice(s) failed: {redact_vin(e)}")
+        raise HTTPException(status_code=502, detail=f"Sending failed: {e}") from e
+    finally:
+        _sending.difference_update(names)
+    return {"status": "sent", "to": recipient, **result}
+
+
 @app.post("/api/email/{filename}")
 async def email_invoice(filename: str, payload: EmailRequest | None = None) -> dict[str, str]:
     """Manually send one invoice PDF; body ``{"to": …}`` overrides the
     configured recipient (the UI pre-populates it with the config default)."""
     file_path = _resolve_invoice_file(filename, (".pdf",))
     recipient = _validated_recipient(payload)
+    if file_path.name in _sending:
+        raise HTTPException(status_code=409, detail="This invoice is being sent already")
+    _sending.add(file_path.name)
     try:
         await asyncio.to_thread(emailer.send_single, file_path, recipient)
     except Exception as e:
-        logger.error(f"Manual email send failed for {filename}: {e}")
+        logger.error(f"Manual email send failed for {redact_vin(filename)}: {e}")
         raise HTTPException(status_code=502, detail=f"Sending failed: {e}") from e
+    finally:
+        _sending.discard(file_path.name)
     return {"status": "sent", "to": recipient}
+
+
+class ExportRequest(BaseModel):
+    """The invoices to export, by file name: the dashboard sends the ones its
+    filters currently show."""
+
+    filenames: list[str]
 
 
 @app.get("/api/export.zip")
 async def export_zip() -> FileResponse:
     """All stored invoice PDFs bundled into a single ZIP for bulk download."""
-    zip_path = await asyncio.to_thread(_build_zip)
+    return await _zip_response(None)
+
+
+@app.post("/api/export.zip")
+async def export_zip_selection(payload: ExportRequest) -> FileResponse:
+    return await _zip_response(set(payload.filenames))
+
+
+async def _zip_response(only: set[str] | None) -> FileResponse:
+    zip_path = await asyncio.to_thread(_build_zip, only)
     # Served from a temp file and deleted after the response: years of
     # invoices assembled in memory could OOM a small Home Assistant box.
     return FileResponse(
@@ -852,7 +1183,7 @@ async def export_zip() -> FileResponse:
     )
 
 
-def _build_zip() -> str:
+def _build_zip(only: set[str] | None = None) -> str:
     import tempfile
     import zipfile
 
@@ -864,6 +1195,8 @@ def _build_zip() -> str:
             for pdf_file in sorted(config.invoice_path.glob("*.pdf")):
                 if pdf_file.name.startswith("."):
                     continue  # internal state files are never invoices
+                if only is not None and pdf_file.name not in only:
+                    continue
                 archive.write(pdf_file, arcname=pdf_file.name)
     except BaseException:
         with suppress(OSError):
@@ -876,18 +1209,43 @@ def _csv_safe(value: Any) -> Any:
     """Neutralize spreadsheet formula injection: text from the Tesla API
     (e.g. site names) must not execute when the CSV is opened in Excel.
     Numbers stay untouched, so negative costs are unaffected."""
-    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@"):
+    if isinstance(value, str) and value.lstrip(" ")[:1] in ("=", "+", "-", "@", "\t", "\r", "\n"):
         return "'" + value
     return value
 
 
+class CsvStyle(StrEnum):
+    """``plain`` is for scripts. Excel needs a byte order mark to recognize
+    UTF-8, and where the decimal separator is a comma (e.g. German) it only
+    splits columns at semicolons and reads 1.5 as a date."""
+
+    PLAIN = "plain"
+    EXCEL = "excel"
+    EXCEL_COMMA = "excel-comma"
+
+
 @app.get("/api/export.csv")
-async def export_csv() -> Response:
+async def export_csv(style: CsvStyle = CsvStyle.PLAIN) -> Response:
     """All invoice metadata as CSV, for expense reports and spreadsheets."""
-    return await asyncio.to_thread(_build_csv)
+    return await asyncio.to_thread(_build_csv, style)
 
 
-def _build_csv() -> Response:
+@app.post("/api/export.csv")
+async def export_csv_selection(payload: ExportRequest, style: CsvStyle = CsvStyle.PLAIN) -> Response:
+    return await asyncio.to_thread(_build_csv, style, set(payload.filenames))
+
+
+def _excel_value(field: str, value: Any, style: CsvStyle) -> Any:
+    if field == "date" and isinstance(value, str) and "T" in value:
+        # Excel does not recognize a "T" or a UTC offset as part of a date
+        day, clock = value[:10], value[11:16]
+        return day if clock == "00:00" else f"{day} {clock}"
+    if style is CsvStyle.EXCEL_COMMA and isinstance(value, float):
+        return str(value).replace(".", ",")
+    return value
+
+
+def _build_csv(style: CsvStyle = CsvStyle.PLAIN, only: set[str] | None = None) -> Response:
     import csv
     import io
 
@@ -903,22 +1261,28 @@ def _build_csv() -> Response:
         "total_cost",
         "currency",
         "filename",
+        "document_type",
     ]
+    # Unreadable/corrupt sidecars come back empty (already logged)
+    metas = [m for m in map(storage.read_json_cached, storage.sidecars(config.invoice_path)) if m]
+    repeated = documents.repeated_filenames(metas)
     rows = []
-    for json_file in config.invoice_path.glob("*.json"):
-        if json_file.name.startswith("."):
-            continue  # internal state files (e.g. the email export state)
-        try:
-            meta = storage.read_json_cached(json_file)
-            if not meta:
-                continue  # unreadable/corrupt sidecar (already logged)
-            rows.append({field: _csv_safe(meta.get(field, "")) for field in fields})
-        except Exception as e:
-            logger.error(f"Failed to read {redact_vin(json_file.name)}: {e}")
+    for meta in metas:
+        if only is not None and meta.get("filename") not in only:
+            continue
+        row = {field: _csv_safe(meta.get(field, "")) for field in fields}
+        if meta.get("filename") in repeated:
+            # Summing the columns must not count a charging session twice
+            row["energy_kwh"] = row["total_cost"] = ""
+        rows.append(row)
     rows.sort(key=lambda r: r.get("date", ""), reverse=True)
 
     buffer = io.StringIO()
-    writer = csv.DictWriter(buffer, fieldnames=fields)
+    if style is not CsvStyle.PLAIN:
+        rows = [{field: _excel_value(field, value, style) for field, value in row.items()} for row in rows]
+        buffer.write("\ufeff")
+    delimiter = ";" if style is CsvStyle.EXCEL_COMMA else ","
+    writer = csv.DictWriter(buffer, fieldnames=fields, delimiter=delimiter)
     writer.writeheader()
     writer.writerows(rows)
     return Response(

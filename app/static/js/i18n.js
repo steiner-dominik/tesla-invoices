@@ -43,7 +43,7 @@ function t(key, params) {
     let text = (I18N[lang] && I18N[lang][key]) ?? (I18N.en && I18N.en[key]) ?? key;
     if (params) {
         for (const [name, value] of Object.entries(params)) {
-            text = text.replaceAll('{' + name + '}', value);
+            text = text.replaceAll('{' + name + '}', () => value); // a function: "$&" in a value is just text
         }
     }
     return text;
@@ -65,6 +65,9 @@ function translatePage() {
     });
     document.querySelectorAll('[data-i18n-placeholder]').forEach((el) => {
         el.placeholder = t(el.dataset.i18nPlaceholder);
+    });
+    document.querySelectorAll('[data-i18n-label]').forEach((el) => {
+        el.setAttribute('aria-label', t(el.dataset.i18nLabel));
     });
 }
 

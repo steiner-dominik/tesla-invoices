@@ -7,7 +7,7 @@ from datetime import datetime
 from email.message import EmailMessage
 from pathlib import Path
 
-from app import storage
+from app import documents, storage
 from app.config import Config
 from app.privacy import redact_vin
 
@@ -41,10 +41,15 @@ class EmailExporter:
     """Sends each downloaded invoice PDF as an email attachment exactly once.
 
     Per-invoice state lives in the JSON metadata sidecar:
-      * ``email_sent`` (timestamp) — successfully emailed; never sent again.
+      * ``email_sent`` (timestamp) — emailed to where invoices are meant to
+        go (the configured recipient, or whoever got the backlog); never sent
+        automatically again.
       * ``email_skipped`` (timestamp) — deliberately not auto-sent (synced
         while export was disabled, or during a sync with sending skipped).
         Skipped invoices can later be sent combined via ``send_skipped``.
+      * ``email_recipients`` — ``[{"to": …, "at": …}]``, every send so far. A
+        copy sent by hand to someone else appears only here: it must not take
+        the invoice off the list for the configured recipient.
 
     ``email_sent`` is only written after a successful send, so a failed send
     is retried on the next cycle (issue #6 semantics).
@@ -81,10 +86,13 @@ class EmailExporter:
             logger.warning(f"Could not persist email export state: {e}")
 
     def _pending_invoices(self) -> list[Path]:
-        """PDFs that were neither emailed nor deliberately skipped."""
+        """PDFs that were neither emailed nor deliberately skipped. Tesla's
+        internal documents are no invoices and only go out by hand."""
         pending = []
         for pdf in sorted(self.config.invoice_path.glob("*.pdf")):
             metadata = self._read_metadata(pdf.with_suffix(".json"))
+            if documents.is_internal(metadata):
+                continue
             if "email_sent" not in metadata and "email_skipped" not in metadata:
                 pending.append(pdf)
         return pending
@@ -93,6 +101,8 @@ class EmailExporter:
         skipped = []
         for pdf in sorted(self.config.invoice_path.glob("*.pdf")):
             metadata = self._read_metadata(pdf.with_suffix(".json"))
+            if documents.is_internal(metadata):
+                continue
             if "email_skipped" in metadata and "email_sent" not in metadata:
                 skipped.append(pdf)
         return skipped
@@ -174,11 +184,12 @@ class EmailExporter:
             f"{FOOTER}\n"
         )
 
-    def _combined_body(self, batch: list[Path], part: int, parts: int) -> str:
+    def _combined_body(self, batch: list[Path], part: int, parts: int, backlog: bool = True) -> str:
         lines = []
         totals: dict[str, float] = {}
-        for pdf in batch:
-            metadata = self._read_metadata(pdf.with_suffix(".json"))
+        batch_metadata = [self._read_metadata(pdf.with_suffix(".json")) for pdf in batch]
+        repeated = documents.repeated_filenames(batch_metadata)
+        for pdf, metadata in zip(batch, batch_metadata, strict=True):
             date = self._fmt_date(metadata.get("date"))[:10] or "unknown"
             kind = (metadata.get("type") or "invoice").ljust(12)
             amount = self._fmt_amount(metadata)
@@ -188,7 +199,7 @@ class EmailExporter:
                 cost = float(metadata.get("total_cost") or 0)
             except (TypeError, ValueError):
                 cost = 0.0
-            if cost:
+            if cost and metadata.get("filename") not in repeated:
                 currency = metadata.get("currency") or ""
                 totals[currency] = totals.get(currency, 0.0) + cost
 
@@ -197,9 +208,12 @@ class EmailExporter:
         )
         part_note = f" (part {part} of {parts})" if parts > 1 else ""
         return (
-            "Hello,\n\n"
-            f"attached is a combined export of {len(batch)} Tesla invoice(s) that were "
-            f"not sent individually by the automatic email export{part_note}.\n\n"
+            "Hello,\n\n" + (
+                f"attached is a combined export of {len(batch)} Tesla invoice(s) that were "
+                f"not sent individually by the automatic email export{part_note}.\n\n"
+                if backlog
+                else f"attached are {len(batch)} Tesla invoice(s){part_note}.\n\n"
+            )
             + "\n".join(lines)
             + ("\n\n" + total_lines if total_lines else "\n")
             + f"\n{FOOTER}\n"
@@ -212,16 +226,20 @@ class EmailExporter:
         # certificate and hostname; smtplib's implicit default has not always
         # done so, and this channel carries credentials and invoices.
         context = ssl.create_default_context()
-        if self.config.email_server_port == 465:
+        security = self.config.email_security
+        if security == "auto":
             # Port 465 speaks implicit TLS from the first byte; STARTTLS
             # would hang against it.
+            security = "tls" if self.config.email_server_port == 465 else "starttls"
+        if security == "tls":
             smtp: smtplib.SMTP = smtplib.SMTP_SSL(
                 self.config.email_server, self.config.email_server_port, timeout=SMTP_TIMEOUT, context=context
             )
         else:
             smtp = smtplib.SMTP(self.config.email_server, self.config.email_server_port, timeout=SMTP_TIMEOUT)
             smtp.ehlo()
-            smtp.starttls(context=context)
+            if security == "starttls":
+                smtp.starttls(context=context)
         if self.config.email_user:
             smtp.login(self.config.email_user, self.config.email_pass)
         return smtp
@@ -247,13 +265,48 @@ class EmailExporter:
         # No recipient address (and no full VIN, which the file name embeds)
         # in the log — logs may end up in bug reports.
         logger.info(f"Sent invoice {redact_vin(pdf.name)} by email")
-        # A manual send of a previously skipped invoice resolves the skip.
-        storage.update_json(metadata_path, {"email_sent": int(time.time())}, remove=("email_skipped",))
+        # A manual send of a previously skipped invoice resolves the skip,
+        # but only if it reached the recipient the skip was about.
+        self._record_sent(metadata_path, recipient, resolves=self._is_configured_recipient(recipient))
 
-    def send_pending(self, skip: bool = False) -> None:
+    def _is_configured_recipient(self, recipient: str) -> bool:
+        def addresses(value: str) -> set[str]:
+            return {a.strip().lower() for a in value.split(",") if a.strip()}
+
+        configured = addresses(self.config.email_to)
+        # Without one, the manual send is the only destination there is
+        return not configured or configured <= addresses(recipient)
+
+    @staticmethod
+    def _record_sent(metadata_path: Path, recipient: str, resolves: bool) -> None:
+        now = int(time.time())
+        history = storage.read_json(metadata_path).get("email_recipients")
+        earlier = history if isinstance(history, list) else []
+        updates: dict = {"email_recipients": [*earlier, {"to": recipient, "at": now}]}
+        if resolves:
+            updates["email_sent"] = now
+        storage.update_json(metadata_path, updates, remove=("email_skipped",) if resolves else ())
+
+    def send_text(self, to: str, subject: str, text: str) -> None:
+        """A plain message without an invoice. Errors propagate."""
+        email = EmailMessage()
+        email["From"] = self.config.email_from
+        email["To"] = to
+        email["Subject"] = subject
+        email.set_content(f"{text}\n\n{FOOTER}\n")
+        with self._connect() as smtp:
+            smtp.send_message(email)
+
+    def send_test(self, to: str) -> None:
+        self.send_text(
+            to, "Tesla Invoices: test email", "The email settings work: this is the test email you asked for."
+        )
+
+    def send_pending(self, skip: bool = False) -> int:
         """Auto-export after a sync. ``skip=True`` (bulk sync with sending
         disabled by the user) marks the new invoices as skipped instead of
-        mailing each one."""
+        mailing each one. Returns how many invoices could not be sent; they
+        are retried after the next sync."""
         state = self._load_state()
         was_enabled = bool(state.get("export_enabled", False))
         enabled = self.config.enable_email_export
@@ -269,7 +322,7 @@ class EmailExporter:
                 )
             if was_enabled or "export_enabled" not in state:
                 self._save_state({"export_enabled": False})
-            return
+            return 0
 
         if not was_enabled:
             # Export was just switched on (or this is the first run of a
@@ -282,32 +335,35 @@ class EmailExporter:
                 "(use 'Send skipped invoices' in Maintenance for the backlog)"
             )
             self._save_state({"export_enabled": True})
-            return
+            return 0
 
         if skip:
             marked = self._mark_pending_skipped()
             if marked:
                 logger.info(f"Email sending skipped for this sync: marked {marked} invoice(s) as skipped")
-            return
+            return 0
 
         with _SEND_LOCK:
             pending = self._pending_invoices()
             if not pending:
                 logger.debug("Email export: nothing to send")
-                return
+                return 0
 
             logger.info(f"Email export: sending {len(pending)} new invoice(s)")
+            sent = 0
             try:
                 with self._connect() as smtp:
                     for pdf in pending:
                         try:
                             self._send_one(smtp, pdf)
-                        except (smtplib.SMTPException, OSError) as e:
+                            sent += 1
+                        except (smtplib.SMTPException, OSError, storage.StorageError) as e:
                             # OSError too: one unreadable PDF must not abort
                             # the loop and silently skip everything after it.
                             logger.error(f"Failed to send mail for {redact_vin(pdf.name)}: {e}")
             except (smtplib.SMTPException, OSError) as e:
                 logger.error(f"Email export via {self.config.email_server} failed: {e}")
+            return len(pending) - sent
 
     def send_single(self, pdf: Path, to: str | None = None) -> None:
         """Send one invoice on demand, optionally to a custom recipient.
@@ -322,44 +378,53 @@ class EmailExporter:
         Returns ``{"sent": <invoices>, "emails": <messages>}``."""
         recipient = (to or self.config.email_to).strip()
         with _SEND_LOCK:
-            skipped = self._skipped_invoices()
-            if not skipped:
-                return {"sent": 0, "emails": 0}
+            # Whoever it goes to: sending the backlog is what clears it
+            return self._send_combined(self._skipped_invoices(), recipient, resolves=True, backlog=True)
 
-            batches: list[list[Path]] = []
-            batch: list[Path] = []
-            batch_bytes = 0
-            for pdf in skipped:
-                size = pdf.stat().st_size
-                if batch and (len(batch) >= MAX_ATTACHMENTS_PER_MAIL or batch_bytes + size > MAX_BYTES_PER_MAIL):
-                    batches.append(batch)
-                    batch, batch_bytes = [], 0
-                batch.append(pdf)
-                batch_bytes += size
-            batches.append(batch)
+    def send_selection(self, pdfs: list[Path], to: str) -> dict:
+        """Send chosen invoices combined. Like a single manual send, it only
+        counts as *the* email of an invoice if the configured recipient got
+        it. Returns the same as ``send_skipped``."""
+        with _SEND_LOCK:
+            return self._send_combined(pdfs, to, resolves=self._is_configured_recipient(to), backlog=False)
 
-            sent = 0
-            with self._connect() as smtp:
-                for index, batch in enumerate(batches, start=1):
-                    email = EmailMessage()
-                    email["From"] = self.config.email_from
-                    email["To"] = recipient
-                    part = f", part {index} of {len(batches)}" if len(batches) > 1 else ""
-                    email["Subject"] = f"Tesla invoices - combined export of {len(batch)} invoice(s){part}"
-                    email.set_content(self._combined_body(batch, index, len(batches)))
-                    for pdf in batch:
-                        email.add_attachment(
-                            pdf.read_bytes(),
-                            maintype="application",
-                            subtype="pdf",
-                            filename=pdf.name,
-                        )
-                    smtp.send_message(email)
+    def _send_combined(self, pdfs: list[Path], recipient: str, resolves: bool, backlog: bool) -> dict:
+        if not pdfs:
+            return {"sent": 0, "emails": 0}
 
-                    now = int(time.time())
-                    for pdf in batch:
-                        storage.update_json(pdf.with_suffix(".json"), {"email_sent": now}, remove=("email_skipped",))
-                    sent += len(batch)
-                    logger.info(f"Sent combined export email {index}/{len(batches)} with {len(batch)} invoice(s)")
+        batches: list[list[Path]] = []
+        batch: list[Path] = []
+        batch_bytes = 0
+        for pdf in pdfs:
+            size = pdf.stat().st_size
+            if batch and (len(batch) >= MAX_ATTACHMENTS_PER_MAIL or batch_bytes + size > MAX_BYTES_PER_MAIL):
+                batches.append(batch)
+                batch, batch_bytes = [], 0
+            batch.append(pdf)
+            batch_bytes += size
+        batches.append(batch)
 
-            return {"sent": sent, "emails": len(batches)}
+        sent = 0
+        with self._connect() as smtp:
+            for index, batch in enumerate(batches, start=1):
+                email = EmailMessage()
+                email["From"] = self.config.email_from
+                email["To"] = recipient
+                part = f", part {index} of {len(batches)}" if len(batches) > 1 else ""
+                email["Subject"] = f"Tesla invoices - combined export of {len(batch)} invoice(s){part}"
+                email.set_content(self._combined_body(batch, index, len(batches), backlog))
+                for pdf in batch:
+                    email.add_attachment(
+                        pdf.read_bytes(),
+                        maintype="application",
+                        subtype="pdf",
+                        filename=pdf.name,
+                    )
+                smtp.send_message(email)
+
+                for pdf in batch:
+                    self._record_sent(pdf.with_suffix(".json"), recipient, resolves=resolves)
+                sent += len(batch)
+                logger.info(f"Sent combined export email {index}/{len(batches)} with {len(batch)} invoice(s)")
+
+        return {"sent": sent, "emails": len(batches)}
