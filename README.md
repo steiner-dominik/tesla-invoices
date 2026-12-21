@@ -32,7 +32,7 @@ Runs anywhere Docker runs — or as a
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dashboard-dark.png">
-    <img src="docs/screenshot-dashboard-light.png" alt="The analytics dashboard: summary cards, monthly energy and cost charts, and the sortable invoice table (shown with example data)" width="850">
+    <img src="docs/screenshot-dashboard-light.png" alt="The analytics dashboard: summary cards, monthly energy and cost charts, comparison with the year before, cost per location, average price and charging heatmaps (shown with example data)" width="850">
   </picture>
   <br>
   <sub>The dashboard follows your system's light/dark theme — so does this screenshot. All data shown is mock data.</sub>
@@ -202,7 +202,7 @@ The dashboard is a thin client over a small REST API you can use directly:
 | `POST /api/email/{filename}` | Email one invoice; JSON body `{"to": "…"}` overrides the configured recipient |
 | `POST /api/email/test` | Send a test message (JSON body `{"to": "…"}` optional) |
 | `POST /api/email/send-skipped` | Email all skipped invoices as a combined, batched export (JSON body `{"to": "…"}` optional) |
-| `GET /api/files`, `GET /api/files/{filename}/preview` | List stored files; the text of one of them (Files tab) |
+| `GET /api/files`, `GET /api/files/{filename}/preview` | List stored files; the text of one of them, or the page width of a PDF (Files tab) |
 | `DELETE /api/files/{filename}?block=true` | Delete one stored PDF (its metadata and raw data files are deleted too); `block` keeps later syncs from downloading it again |
 | `POST /api/files/allow-deleted` | Undo `block` for all deleted invoices |
 | `POST /api/files/rescan` | Re-extract cost/currency and document type from stored PDFs (409 while a sync runs) |

@@ -1,4 +1,13 @@
 <!-- https://developers.home-assistant.io/docs/apps/presentation#keeping-a-changelog -->
+## 2026.12.2
+
+Fixes: a clearer Files tab, PDFs fill the window in the Home Assistant apps, and
+charging billed by the minute (e.g. temporarily in Austria) shows its duration.
+Older invoices are refreshed automatically once more; the CSV export has a new
+last column `charging_minutes`.
+
+**Updating from 2026.12.0 or older? Please read the notes for 2026.12.1 below.**
+
 ## 2026.12.1
 
 **Please check when updating (Docker):**

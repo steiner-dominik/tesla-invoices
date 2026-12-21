@@ -489,3 +489,16 @@ class TestCatchingUpAfterAnUpdate:
         server.downloader.client = FakeTesla([CAR], {CAR: []})
         asyncio.run(server._run_sync(None, "manual (all)"))
         assert syncs() == 1  # only the one by hand
+
+
+def test_sessions_billed_by_time_keep_their_duration():
+    fees = InvoiceDownloader._charging_fee_metadata
+    # As Tesla reports an Austrian session of 2025, idle fee included
+    billed = fees({"fees": [
+        {"feeType": "CHARGING", "usageBase": 27.61, "uom": "min", "totalDue": 13.16, "currencyCode": "EUR"},
+        {"feeType": "PARKING", "usageBase": 0, "uom": "min", "totalDue": 0, "currencyCode": "EUR"},
+    ]})
+    assert (billed["charging_minutes"], billed["energy_kwh"], billed["charging_cost"]) == (28, 0, 13.16)
+    times = {"chargeStartDateTime": "2024-11-01T10:00:00Z", "chargeStopDateTime": "2024-11-01T11:25:40+01:00"}
+    assert fees({"fees": [{"feeType": "CHARGING", "uom": "MIN"}], **times})["charging_minutes"] == 26
+    assert fees({"fees": [{"feeType": "CHARGING", "usageBase": 40, "uom": "kWh"}], **times})["charging_minutes"] == 0

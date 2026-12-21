@@ -986,3 +986,12 @@ def test_email_a_selection(client, monkeypatch):
     assert client.post("/api/email/selection", json={**body, "filenames": []}).status_code == 422
     assert client.post("/api/email/selection", json={**body, "filenames": ["../x.pdf"]}).status_code == 404
     assert server._sending == set()
+
+
+def test_preview_of_a_pdf_tells_its_page_width(client):
+    from .helpers import make_pdf
+
+    (server.config.invoice_path / "a.pdf").write_bytes(make_pdf("x"))
+    (server.config.invoice_path / "broken.pdf").write_bytes(b"%PDF-fake")
+    assert client.get("/api/files/a.pdf/preview").json()["page_width"] == 612
+    assert client.get("/api/files/broken.pdf/preview").json()["page_width"] is None

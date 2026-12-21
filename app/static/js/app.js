@@ -48,6 +48,15 @@ applyTheme((() => {
     try { return localStorage.getItem(THEME_KEY) || 'auto'; } catch (e) { return 'auto'; }
 })());
 
+// ---------- focus ring ----------
+
+// The ring around the focused element helps when using the keyboard. After a
+// click it only irritates, but browsers also draw it when a dialog closes and
+// hands the focus back.
+function noteInput(kind) { document.documentElement.dataset.input = kind; }
+document.addEventListener('pointerdown', () => noteInput('pointer'), true);
+document.addEventListener('keydown', () => noteInput('keyboard'), true);
+
 // ---------- API + dialogs ----------
 
 // Custom header on every mutating request: the backend rejects
@@ -376,6 +385,26 @@ function costText(data) {
     return costsByCurrency(data).map(fmtAmount).join(' + ') || fmtAmount([summary.primary_currency || '', 0]);
 }
 
+// Time instead of energy: sessions Tesla billed by the minute
+function minutesOf(data) {
+    return countedItems(data).reduce((sum, item) => sum + (item.energy_kwh ? 0 : item.charging_minutes || 0), 0);
+}
+
+// "35 min", "3 h 20 min"
+function fmtMinutes(minutes) {
+    const h = Math.floor(minutes / 60);
+    return (h ? h + ' h ' : '') + (minutes % 60) + ' min';
+}
+
+// "132 kWh + 1 h 35 min"
+function usageText(data) {
+    const kwh = energyOf(data), minutes = minutesOf(data);
+    return [
+        ...(kwh ? [fmtNumber(kwh, { maximumFractionDigits: 0 }) + ' kWh'] : []),
+        ...(minutes ? [fmtMinutes(minutes)] : []),
+    ].join(' + ');
+}
+
 function energyOf(data) {
     return countedItems(data).reduce((sum, item) => sum + (item.type === 'charging' ? item.energy_kwh || 0 : 0), 0);
 }
@@ -389,6 +418,8 @@ function renderCards(data) {
 
     document.getElementById('stat-count').textContent = data.filter((item) => !isInternal(item)).length;
     document.getElementById('stat-kwh').textContent = fmtNumber(kwh, { maximumFractionDigits: 1 }) + ' kWh';
+    const minutes = minutesOf(data);
+    document.getElementById('stat-kwh-note').textContent = minutes ? t('minutes_note', { time: fmtMinutes(minutes) }) : '';
 
     const amount = fmtAmount;
     const [main, ...others] = costsByCurrency(data);
@@ -399,7 +430,7 @@ function renderCards(data) {
     // The same figures as one line above the list
     document.getElementById('list-summary').textContent = [
         t('list_count', { n: document.getElementById('stat-count').textContent }),
-        document.getElementById('stat-kwh').textContent,
+        usageText(data) || '0 kWh',
         (total + ' ' + note).trim(),
     ].join(' · ');
 
@@ -428,6 +459,7 @@ function cell(text, className, label) {
 }
 
 const ICONS = {
+    trash: 'M2.5 4.5h11 M6 4.5v-2h4v2 M4 4.5l.7 9h6.6l.7-9 M6.7 7v4 M9.3 7v4',
     download: 'M8 2v8 M4.5 7 8 10.5 11.5 7 M2.5 13.5h11',
     email: 'M1.5 3.5h13v9h-13z M1.5 4 8 9l6.5-5',
 };
@@ -595,10 +627,10 @@ function monthRow(key, items) {
     const totals = document.createElement('span');
     totals.className = 'group-totals';
     const count = items.filter((item) => !isInternal(item)).length;
-    const kwh = energyOf(items);
+    const usage = usageText(items);
     totals.textContent = [
         t(count === 1 ? 'list_count_one' : 'list_count', { n: count }),
-        ...(kwh ? [fmtNumber(kwh, { maximumFractionDigits: 0 }) + ' kWh'] : []),
+        ...(usage ? [usage] : []),
         costText(items),
     ].join(' · ');
     line.append(title, totals);
@@ -698,8 +730,12 @@ function renderTable(data) {
         tr.appendChild(locTd);
 
         const rate = pricePerKwh(item);
-        const kwh = isCharging && item.energy_kwh ? fmtMoney(item.energy_kwh) : '-';
-        tr.appendChild(cell(kwh, 'num' + (kwh === '-' ? ' empty' : ''), t('th_energy')));
+        const byTime = isCharging && !item.energy_kwh && item.charging_minutes;
+        const kwh = isCharging && item.energy_kwh ? fmtMoney(item.energy_kwh)
+            : byTime ? fmtMinutes(item.charging_minutes) : '-';
+        const energyTd = cell(kwh, 'num' + (kwh === '-' ? ' empty' : byTime ? ' by-time' : ''), t('th_energy'));
+        if (byTime) energyTd.title = t('billed_by_time');
+        tr.appendChild(energyTd);
         tr.appendChild(cell(fmtCost(item), 'num cost', t('th_cost')));
         tr.appendChild(cell(rate !== null ? fmtMoney(rate) + ' ' + (item.currency || '') : '-',
             'num' + (rate === null ? ' empty' : ''), t('th_perkwh')));
@@ -764,8 +800,50 @@ function loadPdf(filename) {
     // Replaced rather than navigated: "back" must not step through PDFs.
     const old = document.getElementById('pdf-modal-frame');
     const frame = old.cloneNode();
-    frame.src = filename ? API_DOWNLOAD + encodeURIComponent(filename) + '?inline=true' : 'about:blank';
+    frame.removeAttribute('style');
+    pdfPageWidth = 0;
+    const url = filename && API_DOWNLOAD + encodeURIComponent(filename) + '?inline=true';
+    if (!filename || !scalesPdf) {
+        frame.src = url || 'about:blank';
+    } else {
+        frame.removeAttribute('src');
+        fetchPreview(filename).then(({ page_width: width }) => {
+            if (!frame.isConnected) return; // another invoice was opened meanwhile
+            pdfPageWidth = width || 0;
+            fitPdf();
+            frame.src = url;
+        });
+    }
     old.replaceWith(frame);
+}
+
+// Safari's engine on iOS and in the Home Assistant apps (iPhone, iPad, Mac)
+// shows a PDF in a frame at its real size, in the top left corner, instead of
+// fitting it to the width. There, the frame gets the width of the page and is
+// enlarged as a whole. On a Mac's Safari, which fits it itself, that changes
+// nothing; it cannot be told apart from the app.
+const scalesPdf = /AppleWebKit/.test(navigator.userAgent) && !/Chrome|Chromium|Android/.test(navigator.userAgent);
+let pdfPageWidth = 0;
+
+function fitPdf() {
+    const frame = document.getElementById('pdf-modal-frame');
+    const { clientWidth: width, clientHeight: height } = document.getElementById('pdf-pane');
+    if (!pdfPageWidth || !width) return;
+    const scale = width / pdfPageWidth;
+    frame.style.width = pdfPageWidth + 'px';
+    frame.style.height = height / scale + 'px';
+    frame.style.transform = 'scale(' + scale + ')';
+}
+new ResizeObserver(fitPdf).observe(document.getElementById('pdf-pane'));
+
+async function fetchPreview(filename) {
+    try {
+        const response = await fetch(API_FILES + '/' + encodeURIComponent(filename) + '/preview');
+        return response.ok ? await response.json() : {};
+    } catch (error) {
+        console.error('Failed to load the preview:', error);
+        return {};
+    }
 }
 
 function showModal() {
@@ -778,7 +856,7 @@ function showModal() {
 function openPdf(filename) {
     openItem = null;
     const modal = document.getElementById('pdf-modal');
-    modal.classList.remove('with-details', 'pdf-only');
+    modal.classList.remove('with-details', 'pdf-only', 'text-only');
     document.getElementById('pdf-modal-title').textContent = filename;
     document.getElementById('pdf-modal-dl').href = API_DOWNLOAD + encodeURIComponent(filename);
     document.getElementById('pdf-modal-dl').hidden = false;
@@ -804,7 +882,7 @@ function openInvoice(item) {
     openItem = item;
     const modal = document.getElementById('pdf-modal');
     modal.classList.add('with-details');
-    modal.classList.remove('pdf-only');
+    modal.classList.remove('pdf-only', 'text-only');
     document.getElementById('pdf-modal-title').textContent = rowLocation(item) || t('type_' + item.type);
     const dl = document.getElementById('pdf-modal-dl');
     dl.hidden = !!item.pdf_missing;
@@ -847,6 +925,7 @@ function renderDetails(item, fees) {
     if (accounts().length > 1) add(t('account_title'), accountName(rowAccount(item)));
     add(t('th_location'), [rowLocation(item), item.site_name ? item.country : ''].filter(Boolean).join(' · '));
     if (item.type === 'charging' && item.energy_kwh) add(t('details_energy'), fmtMoney(item.energy_kwh) + ' kWh');
+    if (item.charging_minutes) add(t('details_duration'), fmtMinutes(item.charging_minutes));
     if (rate !== null) add(t('th_perkwh'), fmtMoney(rate) + ' ' + currency);
     add(t('th_cost'), fmtCost(item));
 
@@ -879,9 +958,10 @@ function renderDetails(item, fees) {
             [mail.to, fmtTimestamp(new Date(mail.at * 1000).toISOString()).slice(0, 16)]));
     } else if (item.email_sent) {
         // Sent by a version that did not note the recipient
-        section(t('details_emailed'), [['', fmtTimestamp(new Date(item.email_sent * 1000).toISOString()).slice(0, 16)]]);
+        section(t('details_emailed'), [[t('recipient_unknown'), fmtTimestamp(new Date(item.email_sent * 1000).toISOString()).slice(0, 16)]]);
     }
     const notes = [
+        ...(item.charging_minutes && !item.energy_kwh ? [t('billed_by_time')] : []),
         ...(item.counted_elsewhere ? [t('counted_elsewhere')] : []),
         ...(item.pdf_missing ? [t('pdf_missing') + ': ' + t('pdf_missing_hint')] : []),
         ...(status === 'skipped' || status === 'waiting' ? [t(sentTo.length ? 'details_backlog' : 'email_status_' + status)] : []),
@@ -1355,109 +1435,151 @@ async function loadData(pending) {
 
 // ---------- files tab ----------
 
-// The selected file survives a refresh; an unchanged list is left alone.
-let selectedFile = '';
+// The invoice folder holds up to three files per invoice: the PDF, the data the
+// dashboard works with, and what Tesla reported (for bug reports). They are
+// shown as one row per invoice.
+const FILE_KINDS = ['pdf', 'json', 'raw'];
+let storedFiles = [];
 let shownFiles = '';
+let visibleFiles = 100;
 
-async function showPreview(filename) {
-    const preview = document.getElementById('files-browser-preview');
-    preview.textContent = t('loading_data');
-    let text = '';
-    try {
-        const response = await fetch(API_FILES + '/' + encodeURIComponent(filename) + '/preview');
-        if (response.ok) text = (await response.json()).preview;
-    } catch (error) {
-        console.error('Failed to load the preview:', error);
+function groupFiles(files) {
+    const groups = new Map();
+    for (const file of files) {
+        const known = FILE_KINDS.includes(file.type);
+        const stem = known ? file.name.replace(/\.raw\.json$|\.[^.]+$/, '') : file.name;
+        const group = groups.get(stem) || { stem, size: 0, date: '', files: {} };
+        group.files[known ? file.type : 'other'] = file;
+        group.size += file.size;
+        group.date = file.date || group.date || file.modified;
+        groups.set(stem, group);
     }
-    if (selectedFile === filename) preview.textContent = text || t('no_preview');
+    const invoices = new Map(allData.map((item) => [(item.filename || '').replace(/\.[^.]+$/, ''), item]));
+    for (const group of groups.values()) {
+        const item = invoices.get(group.stem);
+        const type = item ? item.type : (/^tesla_(charging|subscription)_/.exec(group.stem) || [])[1];
+        group.title = (item && rowLocation(item)) || (type ? t('type_' + type) : t('files_other'));
+        group.status = group.files.other ? 'other' : !group.files.pdf ? 'no-pdf' : !group.files.json ? 'no-data' : 'complete';
+    }
+    return [...groups.values()].sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
 }
 
 async function loadFiles(force) {
-    const status = document.getElementById('files-browser-status');
-    const list = document.getElementById('files-browser-list');
-    const preview = document.getElementById('files-browser-preview');
+    const status = document.getElementById('files-status');
     try {
         const response = await fetch(API_FILES);
         if (!response.ok) throw new Error('HTTP ' + response.status);
-        const result = await response.json();
-        const files = result.files || [];
-        status.textContent = t('files_count', { n: files.length });
-        const fingerprint = JSON.stringify(files);
-        if (fingerprint === shownFiles && force !== true) return;
-        shownFiles = fingerprint;
-        list.replaceChildren();
-        if (!files.some((f) => f.name === selectedFile)) {
-            selectedFile = '';
-            preview.textContent = t('files_select');
-        }
-
-        if (files.length === 0) {
-            const empty = document.createElement('div');
-            empty.className = 'center';
-            empty.textContent = t('files_empty');
-            list.appendChild(empty);
-            return;
-        }
-
-        for (const file of files) {
-            const item = document.createElement('div');
-            item.className = 'browser-item' + (file.name === selectedFile ? ' active' : '');
-
-            const name = document.createElement('button');
-            name.type = 'button';
-            name.className = 'fname';
-            name.textContent = file.name;
-
-            const meta = document.createElement('span');
-            meta.className = 'fmeta';
-            const tag = document.createElement('span');
-            tag.className = 'ftag';
-            tag.textContent = file.type;
-            const info = document.createElement('span');
-            // invoice date from the metadata sidecar; file mtime as fallback
-            info.textContent = fmtBytes(file.size) + ' · ' + fmtTimestamp(file.date || file.modified);
-            meta.append(tag, info);
-
-            const actions = document.createElement('span');
-            actions.className = 'factions';
-            if (file.type === 'pdf') {
-                const view = document.createElement('button');
-                view.className = 'action';
-                view.type = 'button';
-                view.textContent = t('action_view');
-                view.addEventListener('click', (e) => { e.stopPropagation(); openPdf(file.name); });
-                actions.appendChild(view);
-            }
-            const dl = document.createElement('a');
-            dl.className = 'action';
-            dl.href = API_DOWNLOAD + encodeURIComponent(file.name);
-            dl.textContent = t('action_download');
-            dl.addEventListener('click', (e) => e.stopPropagation());
-            actions.appendChild(dl);
-            const del = document.createElement('button');
-            del.className = 'action danger';
-            del.type = 'button';
-            del.textContent = t('action_delete');
-            del.addEventListener('click', (e) => { e.stopPropagation(); deleteFile(file.name); });
-            actions.appendChild(del);
-
-            item.append(name, meta, actions);
-            item.addEventListener('click', () => {
-                document.querySelectorAll('.browser-item').forEach((c) => c.classList.remove('active'));
-                item.classList.add('active');
-                selectedFile = file.name;
-                showPreview(file.name);
-            });
-            list.appendChild(item);
-        }
+        const text = await response.text();
+        if (text === shownFiles && force !== true) return; // keep the focus and open menus
+        shownFiles = text;
+        const result = JSON.parse(text);
+        storedFiles = result.files || [];
+        document.getElementById('files-path').textContent = result.path || '';
+        renderFiles();
     } catch (error) {
         console.error('Failed to load files:', error);
+        shownFiles = '';
         status.textContent = t('files_load_failed');
-        list.replaceChildren();
-        shownFiles = selectedFile = '';
-        preview.textContent = t('files_preview_failed');
+        document.getElementById('files-table-body').replaceChildren();
     }
 }
+
+function renderFiles() {
+    const groups = groupFiles(storedFiles);
+    const q = document.getElementById('files-search').value.trim().toLowerCase();
+    const wanted = document.getElementById('files-filter').value;
+    const shown = groups.filter((group) => (!wanted || group.status === wanted)
+        && (!q || (group.title + ' ' + group.stem + ' ' + group.date).toLowerCase().includes(q)));
+
+    document.getElementById('files-status').textContent = [
+        t('files_groups', { n: shown.length }),
+        fmtBytes(shown.reduce((sum, group) => sum + group.size, 0)),
+    ].join(' · ');
+    // Only offer to look for problems there are
+    for (const option of document.getElementById('files-filter').options) {
+        option.disabled = option.value !== '' && !groups.some((group) => group.status === option.value);
+    }
+
+    const tbody = document.getElementById('files-table-body');
+    if (!shown.length) {
+        const row = messageRow(t(groups.length ? 'no_match' : 'files_empty'));
+        row.firstChild.colSpan = 5;
+        tbody.replaceChildren(row);
+        return;
+    }
+    tbody.replaceChildren(...shown.slice(0, visibleFiles).map((group) => {
+        const tr = document.createElement('tr');
+        const date = cell(fmtTimestamp(group.date).slice(0, 10), 'date');
+        date.title = fmtTimestamp(group.date);
+
+        const title = cell('', 'file-title');
+        const name = document.createElement('small');
+        name.textContent = group.stem;
+        title.append(group.title, name);
+
+        const chips = cell('', 'type');
+        for (const kind of [...FILE_KINDS, 'other']) {
+            const file = group.files[kind];
+            if (file) {
+                const chip = document.createElement('button');
+                chip.type = 'button';
+                chip.className = 'action';
+                chip.textContent = t('file_' + kind);
+                chip.title = file.name + ' · ' + fmtBytes(file.size);
+                chip.addEventListener('click', () => (kind === 'pdf' ? openPdf(file.name) : openText(file)));
+                chips.append(chip, ' ');
+            } else if (kind === 'pdf' && !group.files.other) {
+                chips.append(badge('internal', t('pdf_missing'), t('pdf_missing_hint')), ' ');
+            }
+        }
+
+        const actions = cell('', 'num actions');
+        const file = group.files.pdf || group.files.json || group.files.raw;
+        if (file) {
+            const del = iconAction('button', 'trash', t('action_delete'));
+            del.classList.add('danger');
+            del.addEventListener('click', () => deleteFile(file.name));
+            actions.appendChild(del);
+        }
+        tr.append(date, title, chips, cell(fmtBytes(group.size), 'num', t('files_size')), actions);
+        return tr;
+    }));
+    const more = document.getElementById('files-more-btn');
+    more.hidden = shown.length <= visibleFiles;
+    more.textContent = t('show_more', { n: Math.min(100, shown.length - visibleFiles), total: shown.length });
+}
+
+document.getElementById('files-search').addEventListener('input', () => { visibleFiles = 100; renderFiles(); });
+document.getElementById('files-filter').addEventListener('change', () => { visibleFiles = 100; renderFiles(); });
+document.getElementById('files-more-btn').addEventListener('click', () => { visibleFiles += 100; renderFiles(); });
+document.getElementById('files-table-wrap').addEventListener('scroll', (e) => {
+    const { scrollTop, scrollHeight, clientHeight } = e.target;
+    const more = document.getElementById('files-more-btn');
+    if (scrollHeight > clientHeight + 1 && scrollTop + clientHeight > scrollHeight - 400 && !more.hidden) more.click();
+});
+
+// A data file, in the same window as the PDFs
+let openFile = null;
+async function openText(file) {
+    openItem = null;
+    openFile = file;
+    const modal = document.getElementById('pdf-modal');
+    modal.classList.remove('with-details', 'pdf-only');
+    modal.classList.add('text-only');
+    document.getElementById('pdf-modal-title').textContent = file.name;
+    const dl = document.getElementById('pdf-modal-dl');
+    dl.hidden = file.type === 'other'; // only its own files are served
+    dl.href = API_DOWNLOAD + encodeURIComponent(file.name);
+    document.getElementById('text-delete').hidden = file.type === 'other';
+    const view = document.getElementById('text-view');
+    view.textContent = t('loading_data');
+    showModal();
+    const { preview } = await fetchPreview(file.name);
+    if (openFile === file) view.textContent = preview || t('no_preview');
+}
+document.getElementById('text-delete').addEventListener('click', async () => {
+    if (await deleteFile(openFile.name)) closePdf();
+});
 
 // ---------- maintenance actions ----------
 
@@ -1609,7 +1731,7 @@ async function deleteFile(filename) {
         danger: true,
         checkbox: name.endsWith('.pdf') ? { label: t('dlg_delete_block'), checked: false } : null,
     });
-    if (result === null) return; // cancelled
+    if (result === null) return false; // cancelled
     try {
         const response = await apiFetch(
             API_FILES + '/' + encodeURIComponent(filename) + (result.checked ? '?block=true' : ''), { method: 'DELETE' });
@@ -1617,11 +1739,13 @@ async function deleteFile(filename) {
             const body = await response.json().catch(() => ({}));
             throw new Error(body.detail || ('HTTP ' + response.status));
         }
-        loadFiles();
-        loadData(); // analytics change when a metadata sidecar is removed
+        await loadData(); // analytics change when a metadata sidecar is removed
+        await loadFiles(true);
+        return true;
     } catch (error) {
         console.error('Failed to delete file:', error);
         await showError(t('delete_failed', { error: error.message }));
+        return false;
     }
 }
 

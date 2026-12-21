@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 # Bump whenever the metadata/PDF-extraction logic changes: sidecar JSON files
 # with an older (or missing) meta_version are considered stale and re-derived
 # on the next sync or rescan.
-METADATA_VERSION = 4
+METADATA_VERSION = 5
 
 # Only real currency codes (the countries Tesla sells in): with "any three
 # capitals", "CAL 94304" in an address was read as an amount of 94,304 CAL.
@@ -505,17 +505,31 @@ class InvoiceDownloader:
             }
 
         charging_fees = [f for f in fees if f.get("feeType") == "CHARGING"]
+        by_time = [f for f in charging_fees if str(f.get("uom") or "").lower().startswith("min")]
         # No unit given: kWh, as everywhere before the unit was checked
         energy_fees = [f for f in charging_fees if str(f.get("uom") or "kwh").lower() == "kwh"]
         return {
             "energy_kwh": sum(f.get("usageBase") or 0 for f in energy_fees),
             "charging_cost": sum(f.get("totalDue") or 0 for f in charging_fees),
+            # Billed by time, as in Austria for a while from October 2024 (the
+            # meters were not certified). Neither Tesla's data nor the PDF then
+            # names the energy, so this is what there is to show.
+            "charging_minutes": InvoiceDownloader._charging_minutes(session, by_time) if by_time else 0,
             "total_tier1_kwh": sum(f.get("usageTier1") or 0 for f in energy_fees),
             "total_tier2_kwh": sum(f.get("usageTier2") or 0 for f in energy_fees),
             "total_base_cost": sum(f.get("totalBase") or 0 for f in charging_fees),
             "total_cost": sum(f.get("totalDue") or 0 for f in fees),
             "currency": next((f.get("currencyCode") for f in fees if f.get("currencyCode")), ""),
         }
+
+    @staticmethod
+    def _charging_minutes(session: dict, fees: list[dict]) -> int:
+        """The billed minutes, over all price tiers (e.g. 27.61; the PDF
+        lists them per tier); how long the session took if they are missing."""
+        if billed := sum(f.get("usageBase") or 0 for f in fees):
+            return round(billed)
+        start, stop = _instant(session.get("chargeStartDateTime")), _instant(session.get("chargeStopDateTime"))
+        return round((stop - start).total_seconds() / 60) if start and stop and stop > start else 0
 
     @staticmethod
     def _is_thousands_separator(cleaned: str, sep: str) -> bool:
@@ -565,6 +579,20 @@ class InvoiceDownloader:
 
         reader = pypdf.PdfReader(io.BytesIO(pdf_bytes))
         return "\n".join(page.extract_text() or "" for page in reader.pages[:max_pages])
+
+    @staticmethod
+    def pdf_page_width(path: Path) -> float | None:
+        """Width of the first page in points (1/72 inch), as displayed."""
+        import pypdf
+
+        try:
+            page = pypdf.PdfReader(path).pages[0]
+            box = page.cropbox
+            sideways = (page.rotation or 0) % 180 == 90
+            return float(box.height if sideways else box.width) or None
+        except Exception as e:
+            logger.debug(f"Could not read the page size of a PDF: {e}")
+            return None
 
     @staticmethod
     def document_type_from_pdf(pdf_bytes: bytes) -> str:

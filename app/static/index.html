@@ -94,7 +94,7 @@
         <section id="tab-dashboard" role="tabpanel">
             <div class="cards">
                 <div class="panel card"><h3 data-i18n="card_invoices">Invoices</h3><p id="stat-count">-</p></div>
-                <div class="panel card"><h3 data-i18n="card_energy">Energy Charged</h3><p class="kwh" id="stat-kwh">-</p></div>
+                <div class="panel card"><h3 data-i18n="card_energy">Energy Charged</h3><p class="kwh" id="stat-kwh">-</p><small id="stat-kwh-note"></small></div>
                 <div class="panel card"><h3 data-i18n="card_cost">Total Cost</h3><p class="cost" id="stat-cost">-</p><small id="stat-cost-note"></small></div>
                 <div class="panel card"><h3 data-i18n="card_vehicles">Vehicles</h3><p id="stat-vehicles">-</p></div>
             </div>
@@ -176,7 +176,7 @@
                     <option value="perkwh:-1" data-i18n="sort_perkwh">Highest price/kWh first</option>
                 </select>
             </div>
-            <div class="panel table-wrap" id="invoice-table-wrap" tabindex="0" role="region" data-i18n-label="card_invoices">
+            <div class="panel table-wrap scroll-list" id="invoice-table-wrap" tabindex="0" role="region" data-i18n-label="card_invoices">
                 <table>
                     <thead>
                         <tr>
@@ -207,19 +207,34 @@
         </section>
 
         <section id="tab-files" role="tabpanel" hidden>
-            <div class="panel panel-pad">
-                <div class="browser-header">
-                    <h2 class="panel-title flush" data-i18n="files_title">Stored files</h2>
-                    <div class="browser-tools">
-                        <span id="files-browser-status"></span>
-                        <button id="files-refresh-btn" class="btn" type="button" data-i18n="files_refresh">Refresh</button>
-                    </div>
-                </div>
-                <div class="browser-panes">
-                    <div id="files-browser-list" class="browser-list"></div>
-                    <div id="files-browser-preview" class="browser-preview" data-i18n="files_select">Select a file to preview its contents.</div>
-                </div>
+            <p class="tab-intro" data-i18n="files_intro">Every invoice as it is stored: the PDF, the data behind the dashboard, and what Tesla reported about it (to attach to bug reports). You only need this for troubleshooting.</p>
+            <div class="filter-bar">
+                <input type="search" id="files-search" placeholder="Search location, date, file name…" data-i18n-placeholder="files_search" data-i18n-label="search_label">
+                <select id="files-filter" data-i18n-label="files_filter_label">
+                    <option value="" data-i18n="files_all">All files</option>
+                    <option value="no-pdf" data-i18n="files_no_pdf">PDF missing</option>
+                    <option value="no-data" data-i18n="files_no_data">Data missing</option>
+                    <option value="other" data-i18n="files_other">Other file</option>
+                </select>
+                <span class="spacer"></span>
+                <button id="files-refresh-btn" class="btn" type="button" data-i18n="files_refresh">Refresh</button>
             </div>
+            <div class="list-head"><span id="files-status" role="status"></span><code id="files-path"></code></div>
+            <div class="panel table-wrap scroll-list" id="files-table-wrap" tabindex="0" role="region" data-i18n-label="files_title">
+                <table>
+                    <thead>
+                        <tr>
+                            <th data-i18n="th_date">Date</th>
+                            <th data-i18n="files_th_invoice">Invoice</th>
+                            <th data-i18n="files_th_open">Open</th>
+                            <th class="num" data-i18n="files_size">Size</th>
+                            <th class="num" data-i18n="th_actions">Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody id="files-table-body"></tbody>
+                </table>
+            </div>
+            <button id="files-more-btn" class="btn show-more" type="button" hidden></button>
         </section>
 
         <section id="tab-maintenance" role="tabpanel" hidden>
@@ -313,6 +328,7 @@
                 <div class="actions">
                     <button id="details-prev" class="btn details-only" type="button" data-i18n-label="details_prev">‹</button>
                     <button id="details-next" class="btn details-only" type="button" data-i18n-label="details_next">›</button>
+                    <button id="text-delete" class="btn danger" type="button" data-i18n="action_delete">Delete</button>
                     <a id="pdf-modal-dl" class="btn" download data-i18n="action_download">Download</a>
                     <button id="pdf-modal-close" class="btn" type="button" autofocus data-i18n="pdf_close">Close</button>
                 </div>
@@ -325,7 +341,8 @@
                         <button id="details-email" class="btn" type="button" data-i18n="action_email">Email</button>
                     </div>
                 </div>
-                <iframe id="pdf-modal-frame" title="Invoice PDF"></iframe>
+                <div id="pdf-pane"><iframe id="pdf-modal-frame" title="Invoice PDF"></iframe></div>
+                <pre id="text-view" tabindex="0"></pre>
             </div>
         </div>
     </dialog>

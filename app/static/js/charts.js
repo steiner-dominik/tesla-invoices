@@ -306,9 +306,8 @@ function renderLocations(data, currency) {
     const places = new Map();
     for (const item of data) {
         if (!item.site_name || (item.currency || '') !== currency) continue;
-        const place = places.get(item.site_name) || { name: item.site_name, cost: 0, kwh: 0, sessions: 0, items: [] };
+        const place = places.get(item.site_name) || { name: item.site_name, cost: 0, sessions: 0, items: [] };
         place.cost += item.total_cost || 0;
-        place.kwh += item.energy_kwh || 0;
         place.sessions++;
         place.items.push(item);
         places.set(item.site_name, place);
@@ -330,7 +329,7 @@ function renderLocations(data, currency) {
             htmlEl('span', 'rank-value', fmtMoney(place.cost) + ' ' + currency),
             bar,
             htmlEl('span', 'rank-detail', t(place.sessions === 1 ? 'location_detail_one' : 'location_detail', {
-                n: place.sessions, kwh: fmtNumber(place.kwh, { maximumFractionDigits: 0 }),
+                n: place.sessions, usage: usageText(place.items) || '0 kWh',
             }) + (price === null ? '' : ' · ' + fmtMoney(price) + ' ' + currency + '/kWh')));
         row.addEventListener('click', () => showInvoicesMatching(place.name));
         const li = document.createElement('li');
