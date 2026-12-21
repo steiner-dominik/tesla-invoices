@@ -1,6 +1,18 @@
 <!-- https://developers.home-assistant.io/docs/apps/presentation#keeping-a-changelog -->
 ## Unreleased
 
+- **Internal documents are recognized** ([home-assistant-apps#4](https://github.com/steiner-dominik/home-assistant-apps/issues/4)):
+  in Portugal Tesla adds an internal document ("Documento interno") to every
+  charging session next to the invoice. It gets its own label in the dashboard
+  and is no longer emailed automatically (sending it by hand still works).
+  Only the Portuguese document is recognized so far. *Maintenance → Re-scan
+  PDFs* labels the ones already stored.
+- **Charging sessions with several documents are counted once** in the totals,
+  charts and email summaries, whatever the document's language. In the CSV
+  export only one of the rows carries cost and energy, and a new last column
+  `document_type` says `invoice` or `internal`.
+- **Tesla's raw data is saved next to each charging PDF** as `….raw.json`, to
+  attach to bug reports. The VIN and account ids are masked; see the README.
 - Versioning switches to CalVer **`YYYY.M.N`** like Home Assistant (e.g.
   `2026.12.12`; the counter starts above the `2026.12.11` day used before so
   the version still sorts higher). Releases are cut with **Actions → Release**.

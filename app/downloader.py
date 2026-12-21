@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from app import api, storage
+from app import api, documents, storage
 from app.accounts import DEFAULT_ID, owner_of
 from app.api import TeslaAPIClient
 from app.config import Config
@@ -262,19 +262,36 @@ class InvoiceDownloader:
             "country": country_code,
             **self._charging_fee_metadata(session),
             "site_name": session.get("siteLocationName", ""),
+            "charge_session_id": str(session.get("chargeSessionId") or ""),
         }
         self._write_metadata(local_json_path, metadata)
+        self._save_raw(local_pdf_path, session, invoice)
 
         if local_pdf_path.exists():
             logger.debug(f"Invoice {filename} already saved")
-            return
+        else:
+            # Log the Tesla-side file name only: the local name contains the VIN,
+            # and logs may be pasted into public bug reports.
+            logger.info(f"Downloading new charging invoice {filename}")
+            content = self.client.get_charging_invoice(invoice_id, vin)
+            storage.write_bytes_atomic(local_pdf_path, content)
+            logger.debug(f"Saved '{redact_vin(local_pdf_path)}'")
 
-        # Log the Tesla-side file name only: the local name contains the VIN,
-        # and logs may be pasted into public bug reports.
-        logger.info(f"Downloading new charging invoice {filename}")
-        content = self.client.get_charging_invoice(invoice_id, vin)
-        storage.write_bytes_atomic(local_pdf_path, content)
-        logger.debug(f"Saved '{redact_vin(local_pdf_path)}'")
+        if "document_type" not in existing_meta:
+            document_type = self.document_type_from_pdf(local_pdf_path.read_bytes())
+            self._write_metadata(local_json_path, {"document_type": document_type})
+
+    @staticmethod
+    def _save_raw(pdf_path: Path, session: dict, invoice: dict) -> None:
+        """Keep what Tesla reported about this document, for bug reports. A
+        diagnostic aid only: failing to write it must not cost the invoice."""
+        path = storage.raw_path(pdf_path)
+        raw = documents.mask_private({"document": invoice, "session": session})
+        try:
+            if storage.read_json(path) != raw:  # spares flash storage
+                storage.write_json_atomic(path, raw)
+        except OSError as e:
+            logger.warning(f"Could not save {redact_vin(path.name)}: {e}")
 
     @staticmethod
     def _adopt_legacy(old: Path, new: Path) -> None:
@@ -367,13 +384,23 @@ class InvoiceDownloader:
         return mapping.get(normalized, normalized)
 
     @staticmethod
-    def _pdf_text(pdf_bytes: bytes) -> str:
+    def _pdf_text(pdf_bytes: bytes, max_pages: int | None = None) -> str:
         import io
 
         import pypdf
 
         reader = pypdf.PdfReader(io.BytesIO(pdf_bytes))
-        return "\n".join(page.extract_text() or "" for page in reader.pages)
+        return "\n".join(page.extract_text() or "" for page in reader.pages[:max_pages])
+
+    @staticmethod
+    def document_type_from_pdf(pdf_bytes: bytes) -> str:
+        """Whether a charging PDF is the invoice or an internal document; an
+        unreadable PDF counts as an invoice."""
+        try:
+            return documents.classify(InvoiceDownloader._pdf_text(pdf_bytes, max_pages=1))
+        except Exception as e:
+            logger.warning(f"Could not read the document type from a PDF: {e}")
+            return documents.INVOICE
 
     @staticmethod
     def extract_date_from_pdf(pdf_bytes: bytes, currency: str = "") -> datetime | None:

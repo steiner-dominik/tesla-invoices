@@ -20,13 +20,13 @@ from pydantic import BaseModel
 from starlette.background import BackgroundTask
 from starlette.middleware.gzip import GZipMiddleware
 
-from app import auth, storage
+from app import auth, documents, storage
 from app.accounts import DEFAULT_ID, Account, AccountError, AccountRegistry, account_id_for_sub, clean_name
 from app.api import TeslaAPIClient, TeslaAuthError, TokenManager
 from app.config import Config
 from app.downloader import METADATA_VERSION, InvoiceDownloader
 from app.emailer import EmailExporter
-from app.privacy import redact_vin
+from app.privacy import redact_vin, redact_vin_in_filename
 
 
 def _safe_file_entry(path: Path) -> dict[str, Any]:
@@ -36,7 +36,9 @@ def _safe_file_entry(path: Path) -> dict[str, Any]:
         return {}
 
     suffix = path.suffix.lower()
-    if suffix == ".json":
+    if path.name.endswith(storage.RAW_SUFFIX):
+        file_type = "raw"
+    elif suffix == ".json":
         file_type = "json"
     elif suffix == ".pdf":
         file_type = "pdf"
@@ -45,7 +47,7 @@ def _safe_file_entry(path: Path) -> dict[str, Any]:
 
     preview = ""
     try:
-        if file_type == "json":
+        if file_type in ("json", "raw"):
             # metadata sidecars are small; 2000 chars shows them completely
             preview = path.read_text(encoding="utf-8")[:2000]
         elif file_type == "pdf":
@@ -368,22 +370,31 @@ def _collect_analytics() -> dict[str, Any]:
     email_skipped_count = 0
 
     seen: set[Path] = set()
-    for json_file in config.invoice_path.glob("*.json"):
-        if json_file.name.startswith("."):
-            continue  # internal state files (e.g. the email export state)
+    metas: list[tuple[Path, dict]] = []
+    for json_file in storage.sidecars(config.invoice_path):
         seen.add(json_file)
+        # Cached read: unchanged sidecars cost one stat() instead of an
+        # open+parse, which matters once years of invoices accumulate.
+        meta = storage.read_json_cached(json_file)
+        if meta:  # else: unreadable/corrupt sidecar (already logged)
+            metas.append((json_file, meta))
+    repeated = documents.repeated_filenames(m for _, m in metas)
+
+    for json_file, meta in metas:
         try:
-            # Cached read: unchanged sidecars cost one stat() instead of an
-            # open+parse, which matters once years of invoices accumulate.
-            meta = storage.read_json_cached(json_file)
-            if not meta:
-                continue  # unreadable/corrupt sidecar (already logged)
-            data.append(meta)
+            if meta.get("filename") in repeated:
+                # Listed, but its figures are in the totals already (a copy:
+                # cached dicts are read-only)
+                data.append({**meta, "counted_elsewhere": True})
+                counts = False
+            else:
+                data.append(meta)
+                counts = True
             cost = float(meta.get("total_cost", 0) or 0)
-            if cost:
+            if cost and counts:
                 currency = meta.get("currency") or ""
                 cost_by_currency[currency] = cost_by_currency.get(currency, 0.0) + cost
-            if meta.get("type") == "charging":
+            if meta.get("type") == "charging" and counts:
                 total_kwh += float(meta.get("energy_kwh", 0) or 0)
             vehicles.add(meta.get("vehicle_name") or meta.get("vin"))
             # Only count sidecars whose PDF still exists — the combined
@@ -391,6 +402,7 @@ def _collect_analytics() -> dict[str, Any]:
             if (
                 "email_skipped" in meta
                 and "email_sent" not in meta
+                and not documents.is_internal(meta)
                 and json_file.with_suffix(".pdf").exists()
             ):
                 email_skipped_count += 1
@@ -421,7 +433,7 @@ def _collect_analytics() -> dict[str, Any]:
         "primary_currency": primary_currency,
         "total_kwh": round(total_kwh, 2),
         "vehicles": sorted(v for v in vehicles if v),
-        "invoice_count": len(data),
+        "invoice_count": sum(not documents.is_internal(m) for m in data),
         # Manual sending only needs mailserver+from, not the auto-export switch
         "email_configured": emailer.is_configured,
         # Pre-populates the recipient prompt of the manual Email button
@@ -456,7 +468,10 @@ async def list_debug_files() -> dict[str, Any]:
 def _invoice_date(path: Path) -> str:
     """Invoice date from the metadata sidecar (the PDF's mtime is just the
     download time, which says nothing about when the invoice is from)."""
-    sidecar = path if path.suffix == ".json" else path.with_suffix(".json")
+    if path.name.endswith(storage.RAW_SUFFIX):
+        sidecar = path.with_name(path.name.removesuffix(storage.RAW_SUFFIX) + ".json")
+    else:
+        sidecar = path if path.suffix == ".json" else path.with_suffix(".json")
     return str(storage.read_json_cached(sidecar).get("date") or "")
 
 
@@ -482,9 +497,9 @@ def _scan_files() -> dict[str, Any]:
 
 @app.post("/api/files/rescan", status_code=200)
 async def rescan_pdfs() -> dict[str, Any]:
-    """Re-extract cost/currency from stored subscription PDFs with the current
-    parser logic. Charging figures come from the Tesla API, not the PDFs, so
-    those sidecars are refreshed by a normal sync instead."""
+    """Re-extract cost/currency from stored subscription PDFs, and the document
+    type from charging PDFs, with the current parser logic. Charging figures
+    come from the Tesla API, not the PDFs, so a normal sync refreshes those."""
     # Serialized against syncs via the same lock, so the rescan never reads a
     # PDF that is still being downloaded and never fights the downloader over
     # a sidecar. Refuse instead of queueing: a full sync can take minutes.
@@ -500,7 +515,6 @@ def _rescan_pdfs() -> dict[str, Any]:
     import time
 
     updated = 0
-    skipped = 0
     for pdf_path in sorted(config.invoice_path.glob("*.pdf")):
         # PDF text extraction is pure Python and holds the GIL for most of
         # each file; this brief sleep hands the interpreter back to the event
@@ -511,7 +525,13 @@ def _rescan_pdfs() -> dict[str, Any]:
         existing = storage.read_json(json_path)
 
         if existing.get("type") == "charging":
-            skipped += 1
+            try:
+                document_type = downloader.document_type_from_pdf(pdf_path.read_bytes())
+            except OSError as exc:
+                logger.warning(f"Failed to rescan {redact_vin(pdf_path.name)}: {exc}")
+                continue
+            if storage.update_json(json_path, {"document_type": document_type}):
+                updated += 1
             continue
 
         try:
@@ -534,8 +554,8 @@ def _rescan_pdfs() -> dict[str, Any]:
         ):
             updated += 1
 
-    logger.info(f"PDF rescan finished: {updated} metadata file(s) updated, {skipped} charging file(s) skipped")
-    return {"status": "ok", "updated": updated, "skipped_charging": skipped}
+    logger.info(f"PDF rescan finished: {updated} metadata file(s) updated")
+    return {"status": "ok", "updated": updated}
 
 
 @app.post("/api/sync", status_code=202)
@@ -767,9 +787,12 @@ async def download_invoice(filename: str, inline: bool = False):
     """Serve an invoice; ``inline=true`` opens it in the browser instead of downloading."""
     file_path = _resolve_invoice_file(filename, (".pdf", ".json"))
     media_type = "application/pdf" if file_path.suffix == ".pdf" else "application/json"
+    # Raw API data is there to be attached to bug reports, so it is offered
+    # under a name without the full VIN.
+    is_raw = file_path.name.endswith(storage.RAW_SUFFIX)
     return FileResponse(
         path=file_path,
-        filename=file_path.name,
+        filename=redact_vin_in_filename(file_path.name) if is_raw else file_path.name,
         media_type=media_type,
         content_disposition_type="inline" if inline else "attachment",
     )
@@ -789,6 +812,7 @@ async def delete_file(filename: str) -> dict[str, Any]:
         if sidecar.is_file():
             sidecar.unlink()
             sidecar_deleted = True
+        storage.raw_path(file_path).unlink(missing_ok=True)
     logger.info(f"Deleted {redact_vin(file_path.name)} via file browser (sidecar too: {sidecar_deleted})")
     return {"status": "deleted", "file": file_path.name, "sidecar_deleted": sidecar_deleted}
 
@@ -903,18 +927,18 @@ def _build_csv() -> Response:
         "total_cost",
         "currency",
         "filename",
+        "document_type",
     ]
+    # Unreadable/corrupt sidecars come back empty (already logged)
+    metas = [m for m in map(storage.read_json_cached, storage.sidecars(config.invoice_path)) if m]
+    repeated = documents.repeated_filenames(metas)
     rows = []
-    for json_file in config.invoice_path.glob("*.json"):
-        if json_file.name.startswith("."):
-            continue  # internal state files (e.g. the email export state)
-        try:
-            meta = storage.read_json_cached(json_file)
-            if not meta:
-                continue  # unreadable/corrupt sidecar (already logged)
-            rows.append({field: _csv_safe(meta.get(field, "")) for field in fields})
-        except Exception as e:
-            logger.error(f"Failed to read {redact_vin(json_file.name)}: {e}")
+    for meta in metas:
+        row = {field: _csv_safe(meta.get(field, "")) for field in fields}
+        if meta.get("filename") in repeated:
+            # Summing the columns must not count a charging session twice
+            row["energy_kwh"] = row["total_cost"] = ""
+        rows.append(row)
     rows.sort(key=lambda r: r.get("date", ""), reverse=True)
 
     buffer = io.StringIO()

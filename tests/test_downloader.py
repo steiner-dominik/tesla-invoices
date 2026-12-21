@@ -570,7 +570,11 @@ def test_nameless_charging_invoice_is_stored_as_pdf_and_old_files_move(tmp_path)
     assert fetched == []
     meta = json.loads(pdf.with_suffix(".json").read_text())
     assert meta["email_sent"] == "x" and meta["filename"] == pdf.name  # the sidecar moved with it
-    assert sorted(p.name for p in config.invoice_path.iterdir()) == [pdf.with_suffix(".json").name, pdf.name]
+    assert sorted(p.name for p in config.invoice_path.iterdir()) == [
+        pdf.with_suffix(".json").name,
+        pdf.name,
+        pdf.with_suffix(".raw.json").name,
+    ]
 
 
 

@@ -48,6 +48,9 @@ Runs anywhere Docker runs — or as a
   filtering, search, and sorting across your whole fleet.
 - **Built-in PDF viewer** — view any invoice right in the dashboard, no extra login.
 - **CSV export** — one click gets you a spreadsheet-ready export of all invoice data.
+- **Knows invoices from internal documents** — in Portugal Tesla adds an internal
+  document to every charging session; it is labelled, not emailed automatically, and the
+  session is counted only once.
 - **Email export** — optionally sends every new invoice as an email attachment, exactly
   once; individual invoices can also be mailed on demand to any recipient.
 - **Multi-currency aware** — costs are grouped per currency (never blindly converted),
@@ -170,8 +173,8 @@ The dashboard is a thin client over a small REST API you can use directly:
 | `POST /api/email/{filename}` | Email one invoice; JSON body `{"to": "…"}` overrides the configured recipient |
 | `POST /api/email/send-skipped` | Email all skipped invoices as a combined, batched export (JSON body `{"to": "…"}` optional) |
 | `GET /api/files` | List stored files with previews (Files tab) |
-| `DELETE /api/files/{filename}` | Delete one stored PDF (its metadata file is deleted too) |
-| `POST /api/files/rescan` | Re-extract cost/currency from stored PDFs (409 while a sync runs) |
+| `DELETE /api/files/{filename}` | Delete one stored PDF (its metadata and raw data files are deleted too) |
+| `POST /api/files/rescan` | Re-extract cost/currency and document type from stored PDFs (409 while a sync runs) |
 | `POST /api/auth/login/start` | Begin an interactive Tesla login; returns the URL to open |
 | `POST /api/auth/login/complete` | Finish the login (JSON body `{"callback_url": "…"}`) and store the token |
 | `POST /api/auth/token` | Store a pasted refresh token (JSON body `{"refresh_token": "…"}`), verified with Tesla first |
@@ -192,6 +195,15 @@ The dashboard is a thin client over a small REST API you can use directly:
 > ```bash
 > curl -X POST -H 'X-Requested-With: cli' 'http://localhost:9000/api/sync?month=2026-06'
 > ```
+
+## 🐞 Reporting a problem with an invoice
+
+Next to every charging PDF the app saves what Tesla's API reported about it, as
+`….raw.json`. If a document is labelled or counted wrongly, download that file from the
+**Files** tab and attach it to the issue. The VIN and account ids are masked in it, but it
+still contains the time, place and cost of the charging session, so look through it before
+posting it publicly. Please do not post the PDF itself: it shows your name and address.
+Raw files are written during a sync; for older invoices run **Sync all history** once.
 
 ## 🏷️ Versioning & releases
 

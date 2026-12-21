@@ -147,6 +147,18 @@ function rowVehicle(item) {
     return item.vehicle_name || item.vin || accountName(rowAccount(item));
 }
 
+// Tesla can attach an internal document to a charging session next to the
+// invoice (seen in Portugal).
+function isInternal(item) {
+    return item.document_type === 'internal';
+}
+
+// Documents of one charging session all carry its cost and energy; the
+// server marks the ones that must not be added to a total again.
+function countedItems(data) {
+    return data.filter((item) => !item.counted_elsewhere);
+}
+
 // Invoices from before multi-account support carry no account: they can
 // only have come from the default ("main") account.
 const REMOVED_ACCOUNT = '__removed__';
@@ -247,7 +259,7 @@ function filteredData() {
         if (filters.type && item.type !== filters.type) return false;
         if (q) {
             const haystack = [rowLocation(item), item.description, rowVehicle(item), item.type,
-                item.filename, item.date].join(' ').toLowerCase();
+                item.filename, item.date, isInternal(item) ? t('doc_internal') : ''].join(' ').toLowerCase();
             if (!haystack.includes(q)) return false;
         }
         return true;
@@ -302,7 +314,7 @@ function renderCards(data) {
     let kwh = 0;
     const currencies = new Set();
     const vehicles = new Set();
-    for (const item of data) {
+    for (const item of countedItems(data)) {
         const c = item.total_cost || 0;
         if (c) currencies.add(item.currency || '');
         if ((item.currency || '') === primary) costPrimary += c;
@@ -310,7 +322,7 @@ function renderCards(data) {
         vehicles.add(item.vehicle_name || item.vin); // real cars only, not the account fallback
     }
 
-    document.getElementById('stat-count').textContent = data.length;
+    document.getElementById('stat-count').textContent = data.filter((item) => !isInternal(item)).length;
     document.getElementById('stat-kwh').textContent = fmtNumber(kwh, { maximumFractionDigits: 1 }) + ' kWh';
     document.getElementById('stat-cost').textContent = fmtMoney(costPrimary) + ' ' + primary;
 
@@ -479,7 +491,8 @@ function renderBarChart(containerId, captionId, buckets, color, unit) {
     container.appendChild(svg);
 }
 
-function renderCharts(data) {
+function renderCharts(allItems) {
+    const data = countedItems(allItems);
     const primary = summary.primary_currency || '';
     const range = monthRange(data);
     renderBarChart(
@@ -557,6 +570,12 @@ function renderTable(data) {
         badge.className = 'badge ' + (isCharging ? 'charging' : 'subscription');
         badge.textContent = item.type ? t('type_' + item.type) : '-';
         typeTd.appendChild(badge);
+        if (isInternal(item)) {
+            const docBadge = document.createElement('span');
+            docBadge.className = 'badge internal';
+            docBadge.textContent = t('doc_internal');
+            typeTd.append(' ', docBadge);
+        }
         tr.appendChild(typeTd);
 
         const loc = rowLocation(item) || '-';
@@ -569,6 +588,13 @@ function renderTable(data) {
 
         const rate = pricePerKwh(item);
         tr.appendChild(cell(rate !== null ? fmtMoney(rate) + ' ' + (item.currency || '') : '-', 'num'));
+
+        if (item.counted_elsewhere) {
+            tr.querySelectorAll('td.num').forEach((td) => {
+                td.classList.add('counted-elsewhere');
+                td.title = t('counted_elsewhere');
+            });
+        }
 
         const actionTd = document.createElement('td');
         actionTd.className = 'num';
@@ -1174,8 +1200,10 @@ document.getElementById('rescan-btn').addEventListener('click', async () => {
 });
 
 async function deleteFile(filename) {
-    const isMetadata = filename.toLowerCase().endsWith('.json');
-    const message = t(isMetadata ? 'dlg_delete_json' : 'dlg_delete_pdf', { file: filename });
+    const name = filename.toLowerCase();
+    let message = t('dlg_delete_pdf', { file: filename });
+    if (name.endsWith('.raw.json')) message = t('dlg_delete_raw', { file: filename });
+    else if (name.endsWith('.json')) message = t('dlg_delete_json', { file: filename });
     const result = await showDialog({ title: t('dlg_delete_title'), message, okLabel: t('action_delete') });
     if (result === null) return; // cancelled
     try {

@@ -7,7 +7,7 @@ from datetime import datetime
 from email.message import EmailMessage
 from pathlib import Path
 
-from app import storage
+from app import documents, storage
 from app.config import Config
 from app.privacy import redact_vin
 
@@ -81,10 +81,13 @@ class EmailExporter:
             logger.warning(f"Could not persist email export state: {e}")
 
     def _pending_invoices(self) -> list[Path]:
-        """PDFs that were neither emailed nor deliberately skipped."""
+        """PDFs that were neither emailed nor deliberately skipped. Tesla's
+        internal documents are no invoices and only go out by hand."""
         pending = []
         for pdf in sorted(self.config.invoice_path.glob("*.pdf")):
             metadata = self._read_metadata(pdf.with_suffix(".json"))
+            if documents.is_internal(metadata):
+                continue
             if "email_sent" not in metadata and "email_skipped" not in metadata:
                 pending.append(pdf)
         return pending
@@ -93,6 +96,8 @@ class EmailExporter:
         skipped = []
         for pdf in sorted(self.config.invoice_path.glob("*.pdf")):
             metadata = self._read_metadata(pdf.with_suffix(".json"))
+            if documents.is_internal(metadata):
+                continue
             if "email_skipped" in metadata and "email_sent" not in metadata:
                 skipped.append(pdf)
         return skipped
@@ -177,8 +182,9 @@ class EmailExporter:
     def _combined_body(self, batch: list[Path], part: int, parts: int) -> str:
         lines = []
         totals: dict[str, float] = {}
-        for pdf in batch:
-            metadata = self._read_metadata(pdf.with_suffix(".json"))
+        batch_metadata = [self._read_metadata(pdf.with_suffix(".json")) for pdf in batch]
+        repeated = documents.repeated_filenames(batch_metadata)
+        for pdf, metadata in zip(batch, batch_metadata, strict=True):
             date = self._fmt_date(metadata.get("date"))[:10] or "unknown"
             kind = (metadata.get("type") or "invoice").ljust(12)
             amount = self._fmt_amount(metadata)
@@ -188,7 +194,7 @@ class EmailExporter:
                 cost = float(metadata.get("total_cost") or 0)
             except (TypeError, ValueError):
                 cost = 0.0
-            if cost:
+            if cost and metadata.get("filename") not in repeated:
                 currency = metadata.get("currency") or ""
                 totals[currency] = totals.get(currency, 0.0) + cost
 

@@ -183,7 +183,8 @@
                 <p data-i18n="maint_rescan_text">
                     Re-extracts cost and currency from the stored subscription PDFs with the current
                     parser. Useful after an app update when older metadata contains wrong values.
-                    Charging figures come from the Tesla API and are refreshed by a sync instead.
+                    For charging PDFs it checks whether they are an invoice or an internal document;
+                    their figures come from the Tesla API and are refreshed by a sync instead.
                 </p>
                 <button id="rescan-btn" class="btn primary" type="button" data-i18n="btn_rescan">Re-scan PDFs</button>
                 <span id="rescan-status" class="maint-status"></span>

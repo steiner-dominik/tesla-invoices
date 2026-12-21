@@ -20,3 +20,10 @@ _VIN_RE = re.compile(r"(?<![A-HJ-NPR-Z0-9])[A-HJ-NPR-Z0-9]{13}([A-HJ-NPR-Z0-9]{4
 def redact_vin(text: object) -> str:
     """Replace every full VIN in ``text`` with ``…<last 4 characters>``."""
     return _VIN_RE.sub(r"…\1", str(text))
+
+
+def redact_vin_in_filename(filename: str) -> str:
+    """The name of a stored invoice with all but the VIN's last 4 characters
+    dropped. Unlike ``redact_vin`` it only touches the VIN's own position, so
+    a 17-character Tesla document number (e.g. 4036P0001556506PT) survives."""
+    return re.sub(r"^(tesla_[a-z]+_invoice_)[A-HJ-NPR-Z0-9]{13}(?=[A-HJ-NPR-Z0-9]{4}_)", r"\1", filename)

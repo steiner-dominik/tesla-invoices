@@ -18,9 +18,23 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
+# Tesla's own answer about a charging session, saved next to the PDF it
+# belongs to. Only there to be read by humans; not a metadata sidecar.
+RAW_SUFFIX = ".raw.json"
+
 # One process-wide lock: sidecar updates are tiny and rare, so per-file
 # locking would buy nothing but bookkeeping.
 _LOCK = threading.RLock()
+
+
+def raw_path(pdf_path: Path) -> Path:
+    return pdf_path.with_suffix(RAW_SUFFIX)
+
+
+def sidecars(directory: Path) -> list[Path]:
+    """All metadata sidecars, without internal state files (leading dot, e.g.
+    the email export state) and raw API data."""
+    return [p for p in directory.glob("*.json") if not p.name.startswith(".") and not p.name.endswith(RAW_SUFFIX)]
 
 
 def read_json(path: Path) -> dict:

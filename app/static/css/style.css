@@ -301,6 +301,8 @@ td.loc { max-width: 11rem; overflow: hidden; text-overflow: ellipsis; white-spac
 }
 .badge.charging { background: var(--badge-charging-bg); color: var(--badge-charging-fg); }
 .badge.subscription { background: var(--badge-sub-bg); color: var(--badge-sub-fg); }
+.badge.internal { background: var(--bg); color: var(--muted); }
+td.counted-elsewhere { color: var(--muted); }
 .row-actions { display: flex; gap: 0.35rem; justify-content: flex-end; }
 a.action, button.action {
     color: var(--accent);
