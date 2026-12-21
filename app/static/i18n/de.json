@@ -27,6 +27,7 @@
     "card_vehicles": "Fahrzeuge",
     "cost_note": "plus {amounts}",
     "chart_energy": "Energie pro Monat",
+    "chart_minutes": "Nach Zeit abgerechnet (Minuten)",
     "chart_cost": "Kosten pro Monat",
     "chart_total": "Gesamt",
     "chart_empty": "Keine Daten für die aktuellen Filter.",
@@ -149,6 +150,7 @@
     "pdf_missing_hint": "Der Download ist fehlgeschlagen. Die nächste Synchronisierung dieses Monats versucht es erneut.",
     "show_more": "{n} weitere anzeigen (von {total})",
     "search_label": "Suche",
+    "search_clear": "Suche leeren",
     "th_year": "Jahr",
     "email_filter_label": "E-Mail: alle",
     "email_status_sent": "Gemailt",
@@ -213,7 +215,7 @@
     "billed_by_time": "Nach Zeit abgerechnet: Tesla nennt für diese Ladung keine Energiemenge.",
     "details_duration": "Ladedauer",
     "recipient_unknown": "Empfänger nicht gespeichert (vor Version 2026.12.1 gesendet)",
-    "files_intro": "Jede Rechnung, wie sie gespeichert ist: das PDF, die Daten für das Dashboard und was Tesla dazu gemeldet hat (für Fehlerberichte). Du brauchst das nur bei Problemen.",
+    "files_intro": "Jede Rechnung, wie sie gespeichert ist: das PDF, die Daten für das Dashboard und die Rohdaten von Tesla (für Fehlerberichte). Du brauchst das nur bei Problemen.",
     "files_search": "Standort, Datum, Dateiname suchen…",
     "files_filter_label": "Anzeigen",
     "files_all": "Alle Dateien",
@@ -226,6 +228,6 @@
     "files_th_open": "Öffnen",
     "file_pdf": "PDF",
     "file_json": "Daten",
-    "file_raw": "Tesla-Daten",
+    "file_raw": "Rohdaten",
     "file_other": "Öffnen"
 }

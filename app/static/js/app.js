@@ -57,6 +57,13 @@ function noteInput(kind) { document.documentElement.dataset.input = kind; }
 document.addEventListener('pointerdown', () => noteInput('pointer'), true);
 document.addEventListener('keydown', () => noteInput('keyboard'), true);
 
+// The web view of the Home Assistant app opens a list only when the field gets
+// the focus, and leaves the focus there afterwards: a second click on the same
+// filter did nothing. Without the focus, every click opens it.
+document.addEventListener('pointerdown', (e) => {
+    if (e.target instanceof HTMLSelectElement && e.target === document.activeElement) e.target.blur();
+}, true);
+
 // ---------- API + dialogs ----------
 
 // Custom header on every mutating request: the backend rejects
@@ -1267,6 +1274,12 @@ function filtersChanged() {
     requestAnimationFrame(() => { document.getElementById('invoice-table-wrap').scrollTop = 0; });
 }
 
+document.querySelectorAll('.search-clear').forEach((btn) => btn.addEventListener('click', () => {
+    const input = btn.previousElementSibling;
+    input.value = '';
+    input.dispatchEvent(new Event('input'));
+    input.focus();
+}));
 document.getElementById('filter-search').addEventListener('input', (e) => {
     filters.search = e.target.value.trim();
     filtersChanged();

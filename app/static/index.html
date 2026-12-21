@@ -68,7 +68,10 @@
         </nav>
 
         <div class="filter-bar" id="filter-bar">
-            <input type="search" id="filter-search" placeholder="Search location, vehicle, file…" data-i18n-placeholder="search_placeholder" aria-label="Search" data-i18n-label="search_label">
+            <div class="search-field">
+                <input type="search" id="filter-search" placeholder="Search location, vehicle, file…" data-i18n-placeholder="search_placeholder" aria-label="Search" data-i18n-label="search_label">
+                <button class="search-clear" type="button" aria-label="Clear search" data-i18n-label="search_clear">×</button>
+            </div>
             <select id="filter-year" data-i18n-label="th_year"><option value="" data-i18n="all_years">All years</option></select>
             <select id="filter-account" data-i18n-label="account_title" hidden><option value="" data-i18n="all_accounts">All accounts</option></select>
             <select id="filter-vehicle" data-i18n-label="th_vehicle"><option value="" data-i18n="all_vehicles">All vehicles</option></select>
@@ -106,6 +109,7 @@
                         <span class="chart-caption" id="caption-kwh"></span>
                     </div>
                     <div id="chart-kwh"></div>
+                    <div id="chart-minutes" hidden></div>
                 </div>
                 <div class="panel chart-card">
                     <div class="chart-head">
@@ -207,9 +211,12 @@
         </section>
 
         <section id="tab-files" role="tabpanel" hidden>
-            <p class="tab-intro" data-i18n="files_intro">Every invoice as it is stored: the PDF, the data behind the dashboard, and what Tesla reported about it (to attach to bug reports). You only need this for troubleshooting.</p>
+            <p class="tab-intro" data-i18n="files_intro">Every invoice as it is stored: the PDF, the data behind the dashboard, and the raw data from Tesla (for bug reports). You only need this for troubleshooting.</p>
             <div class="filter-bar">
-                <input type="search" id="files-search" placeholder="Search location, date, file name…" data-i18n-placeholder="files_search" data-i18n-label="search_label">
+                <div class="search-field">
+                    <input type="search" id="files-search" placeholder="Search location, date, file name…" data-i18n-placeholder="files_search" data-i18n-label="search_label">
+                    <button class="search-clear" type="button" aria-label="Clear search" data-i18n-label="search_clear">×</button>
+                </div>
                 <select id="files-filter" data-i18n-label="files_filter_label">
                     <option value="" data-i18n="files_all">All files</option>
                     <option value="no-pdf" data-i18n="files_no_pdf">PDF missing</option>
@@ -258,7 +265,7 @@
                     If the automatic email export is enabled, you will be asked whether the invoices
                     found by this sync should also be emailed (default: no).
                 </p>
-                <button id="sync-btn" class="btn primary" type="button" data-i18n="btn_sync_all">Sync all history</button>
+                <button id="sync-btn" class="btn" type="button" data-i18n="btn_sync_all">Sync all history</button>
                 <span id="sync-status" class="maint-status"></span>
             </div>
 
@@ -276,7 +283,7 @@
                     skipped) are marked as skipped and never emailed automatically. Send them here
                     as a combined export — batched into a few emails instead of one mail per invoice.
                 </p>
-                <button id="send-skipped-btn" class="btn primary" type="button" disabled data-i18n="btn_send_skipped">Send skipped invoices</button>
+                <button id="send-skipped-btn" class="btn" type="button" disabled data-i18n="btn_send_skipped">Send skipped invoices</button>
                 <span id="send-skipped-status" class="maint-status"></span>
             </div>
 
@@ -288,7 +295,7 @@
                     For charging PDFs it checks whether they are an invoice or an internal document;
                     their figures come from the Tesla API and are refreshed by a sync instead.
                 </p>
-                <button id="rescan-btn" class="btn primary" type="button" data-i18n="btn_rescan">Re-scan PDFs</button>
+                <button id="rescan-btn" class="btn" type="button" data-i18n="btn_rescan">Re-scan PDFs</button>
                 <span id="rescan-status" class="maint-status"></span>
             </div>
 
