@@ -672,10 +672,13 @@ def _scan_files() -> dict[str, Any]:
 
 
 @app.get("/api/files/{filename}/preview")
-async def preview_file(filename: str) -> dict[str, str]:
+async def preview_file(filename: str) -> dict[str, Any]:
     file_path = _resolve_invoice_file(filename, (".pdf", ".json"))
     if file_path.suffix == ".pdf":
-        return {"preview": f"PDF ({file_path.stat().st_size} bytes)"}
+        # The page width lets the dashboard scale the PDF where the browser
+        # does not (Safari's engine on iOS and in the Home Assistant apps)
+        width = await asyncio.to_thread(InvoiceDownloader.pdf_page_width, file_path)
+        return {"preview": f"PDF ({file_path.stat().st_size} bytes)", "page_width": width}
     # The raw data of a session can be long; its start is enough to look at
     text = await asyncio.to_thread(file_path.read_text, encoding="utf-8", errors="replace")
     return {"preview": text if len(text) <= PREVIEW_LENGTH else text[:PREVIEW_LENGTH] + "\n…"}
@@ -1262,6 +1265,7 @@ def _build_csv(style: CsvStyle = CsvStyle.PLAIN, only: set[str] | None = None) -
         "currency",
         "filename",
         "document_type",
+        "charging_minutes",
     ]
     # Unreadable/corrupt sidecars come back empty (already logged)
     metas = [m for m in map(storage.read_json_cached, storage.sidecars(config.invoice_path)) if m]
@@ -1273,7 +1277,7 @@ def _build_csv(style: CsvStyle = CsvStyle.PLAIN, only: set[str] | None = None) -
         row = {field: _csv_safe(meta.get(field, "")) for field in fields}
         if meta.get("filename") in repeated:
             # Summing the columns must not count a charging session twice
-            row["energy_kwh"] = row["total_cost"] = ""
+            row["energy_kwh"] = row["total_cost"] = row["charging_minutes"] = ""
         rows.append(row)
     rows.sort(key=lambda r: r.get("date", ""), reverse=True)
 
