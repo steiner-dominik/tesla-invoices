@@ -27,6 +27,7 @@
     "card_vehicles": "Vehicles",
     "cost_note": "plus {amounts}",
     "chart_energy": "Energy per month",
+    "chart_minutes": "Billed by time (minutes)",
     "chart_cost": "Cost per month",
     "chart_total": "Total",
     "chart_empty": "No data for the current filters.",
@@ -149,6 +150,7 @@
     "pdf_missing_hint": "The download failed. The next sync that covers this month tries again.",
     "show_more": "Show {n} more (of {total})",
     "search_label": "Search",
+    "search_clear": "Clear search",
     "th_year": "Year",
     "email_filter_label": "Email: all",
     "email_status_sent": "Emailed",
@@ -213,7 +215,7 @@
     "billed_by_time": "Billed by time: Tesla reports no energy for this session.",
     "details_duration": "Charging time",
     "recipient_unknown": "Recipient not recorded (sent before version 2026.12.1)",
-    "files_intro": "Every invoice as it is stored: the PDF, the data behind the dashboard, and what Tesla reported about it (to attach to bug reports). You only need this for troubleshooting.",
+    "files_intro": "Every invoice as it is stored: the PDF, the data behind the dashboard, and the raw data from Tesla (for bug reports). You only need this for troubleshooting.",
     "files_search": "Search location, date, file name…",
     "files_filter_label": "Show",
     "files_all": "All files",
@@ -226,6 +228,6 @@
     "files_th_open": "Open",
     "file_pdf": "PDF",
     "file_json": "Data",
-    "file_raw": "Tesla's report",
+    "file_raw": "Raw Data",
     "file_other": "Open"
 }

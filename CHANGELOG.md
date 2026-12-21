@@ -1,12 +1,34 @@
 <!-- https://developers.home-assistant.io/docs/apps/presentation#keeping-a-changelog -->
+## 2026.12.3
+
+- A filter opens again on the second click (Home Assistant app on the Mac).
+- "Energy per month" also shows the minutes of charging billed by time.
+- "Average price per kWh": months without a price are bridged by a dashed line.
+- Search fields have a button to clear them, and the header stays in view.
+
+**Breaking changes if you update from 2026.12.0 or older:**
+
+- `docker.env` is now `.env`. If you take over the new `docker-compose.yml`,
+  rename your file; otherwise its settings, a web UI login included, are no
+  longer used.
+- Without a web UI login, the dashboard only opens under an IP address or a
+  local name. For a domain of your own, set `ALLOWED_HOSTS`.
+- `ENABLE_…` switches now accept `1`, `yes` and `on` (which used to mean
+  "off"). Anything unknown stops the app with an error instead of meaning "off".
+- Without `POLLING_INTERVAL`, the app checks every 60 instead of 15 minutes.
+- `/docs` and `/openapi.json` are gone, and `GET /api/files` no longer contains
+  previews.
+- The CSV export has two more columns at the end: `document_type` and
+  `charging_minutes`.
+
+All new features are listed under 2026.12.1 below.
+
 ## 2026.12.2
 
 Fixes: a clearer Files tab, PDFs fill the window in the Home Assistant apps, and
 charging billed by the minute (e.g. temporarily in Austria) shows its duration.
 Older invoices are refreshed automatically once more; the CSV export has a new
 last column `charging_minutes`.
-
-**Updating from 2026.12.0 or older? Please read the notes for 2026.12.1 below.**
 
 ## 2026.12.1
 

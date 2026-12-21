@@ -107,6 +107,11 @@ header {
     flex-wrap: wrap;
     gap: 0.75rem;
 }
+/* Stays in view while the page scrolls, unless the window is very low */
+@media (min-height: 25rem) {
+    header { position: sticky; top: 0; z-index: 10; }
+    html { scroll-padding-top: 5rem; }
+}
 header h1 { font-size: 1.25rem; margin: 0; }
 #sync-chip {
     font-size: 0.8rem;
@@ -229,11 +234,8 @@ main { max-width: 78rem; margin: 0 auto; padding: 1.5rem; }
 .chart-caption { font-size: 0.78rem; color: var(--muted); min-height: 1.1rem; }
 .chart-caption b { color: var(--text); font-weight: 600; }
 .chart-card svg { width: 100%; height: auto; display: block; margin-top: 0.35rem; }
-.chart-card svg rect.bar { cursor: pointer; transition: opacity 0.1s; }
-.chart-card svg rect.bar:hover { opacity: 0.75; }
-/* Zero-value months: thin stub bar, faded so it reads as "empty".
-   Placed after the :hover rule so the fade also wins on hover. */
-.chart-card svg rect.bar.zero { opacity: 0.35; }
+/* Zero-value months: thin stub bar, faded so it reads as "empty" */
+.chart-card svg .bar.zero { opacity: 0.35; }
 /* Grid/label colors via classes so they follow the active theme */
 .chart-card svg line.grid { stroke: var(--chart-grid); }
 .chart-card svg line.grid.base { stroke: var(--chart-grid-base); }
@@ -244,7 +246,9 @@ main { max-width: 78rem; margin: 0 auto; padding: 1.5rem; }
 .chart-card svg .bar.current { fill: var(--accent); }
 .chart-card svg .bar.previous { fill: var(--muted); }
 .chart-card svg .bar.cost { fill: var(--green); }
+.chart-card svg .bar.by-time { fill: var(--muted); }
 .chart-card svg .line { fill: none; stroke: var(--accent); stroke-width: 1.6; stroke-linejoin: round; stroke-linecap: round; }
+.chart-card svg .line.gap { stroke-width: 1.2; stroke-dasharray: 1.5 4; opacity: 0.6; }
 .chart-card svg .dot { fill: var(--accent); stroke: var(--card); stroke-width: 1; }
 .chart-note { color: var(--muted); font-size: 0.75rem; margin: 0.6rem 0 0; }
 .chart-card.wide { grid-column: 1 / -1; }
@@ -304,7 +308,23 @@ main { max-width: 78rem; margin: 0 auto; padding: 1.5rem; }
     background: var(--card);
     color: var(--text);
 }
-.filter-bar input[type="search"] { flex: 1 1 12rem; min-width: 10rem; }
+.search-field { flex: 1 1 12rem; min-width: 10rem; position: relative; }
+.search-field input[type="search"] { width: 100%; padding-right: 2.2rem; }
+/* One clear button that looks the same everywhere: not every browser has its own */
+.search-field input::-webkit-search-cancel-button { display: none; }
+.search-clear {
+    position: absolute;
+    inset: 0 0 0 auto;
+    width: 2.2rem;
+    border: none;
+    background: none;
+    color: var(--muted);
+    font-size: 1.15rem;
+    line-height: 1;
+    cursor: pointer;
+}
+.search-clear:hover { color: var(--text); }
+.search-field input:placeholder-shown + .search-clear { display: none; }
 .filter-bar select { max-width: 9.5rem; text-overflow: ellipsis; }
 .filter-bar .spacer { flex: 1; }
 .btn {
@@ -616,9 +636,12 @@ tr.group th > div { display: flex; justify-content: space-between; gap: 1rem; }
 #mobile-sort { display: none; }
 @media (max-width: 48rem) {
     main { padding: 1rem; }
-    header { padding: 0.75rem 1rem; }
+    /* The header takes three rows here: only the title stays in view */
+    header { display: contents; }
+    header h1 { position: sticky; top: 0; z-index: 10; padding: 0.7rem 1rem 0.6rem; background: var(--card); box-shadow: 0 1px 0 var(--border); }
+    .header-right { padding: 0 1rem 0.75rem; background: var(--card); border-bottom: 1px solid var(--border); }
     #mobile-sort { display: block; }
-    .filter-bar input[type="search"] { flex-basis: 100%; }
+    .search-field { flex-basis: 100%; }
     .filter-bar select { flex: 1 1 8rem; min-width: 0; max-width: none; }
     .filter-bar .spacer { display: none; }
     .filter-bar .btn { flex: 1; }

@@ -85,8 +85,8 @@ function weekdayName(index, style = 'short') {
 // Round axis steps (1, 2, 2.5, 5 × 10ⁿ), so every tick label is exact.
 // Columns start at zero, since their length is the value. A line may not:
 // ``min`` lets it zoom in on where the values are.
-function axisTicks(max, min = 0) {
-    const raw = Math.max(max - min, max * 0.1) / 4;
+function axisTicks(max, min = 0, count = 4) {
+    const raw = Math.max(max - min, max * 0.1) / count;
     if (raw <= 0) return [0, 1];
     const pow = Math.pow(10, Math.floor(Math.log10(raw)));
     const step = [1, 2, 2.5, 5, 10].find((s) => s * pow >= raw * 0.999) * pow;
@@ -114,8 +114,11 @@ function hiddenTable(labels, series, format) {
 
 // One value axis, one or two series. ``series``: { name, values, className };
 // null values are gaps. ``type``: 'columns' or 'line'. ``caption``:
-// { id, label, value } is what the caption shows while nothing is pointed at.
-function renderAxisChart(containerId, { type, labels, ticksEvery, tickLabels, series, format, caption }) {
+// { id, label, value } is what the caption shows while nothing is pointed at,
+// ``describe(i)`` what it shows for a month (default: the values). ``part`` is
+// for two charts above each other that share the months: the 'top' one leaves
+// the month labels to the 'bottom' one, which carries a ``title``.
+function renderAxisChart(containerId, { type, labels, ticksEvery, tickLabels, series, format, caption, describe, part, title }) {
     const container = document.getElementById(containerId);
     const resetCaption = () => setCaption(caption.id, caption.label, caption.value);
     if (!series.some((s) => s.values.some((v) => v))) {
@@ -125,10 +128,12 @@ function renderAxisChart(containerId, { type, labels, ticksEvery, tickLabels, se
     }
     resetCaption();
 
-    const W = 480, H = 190, padL = 38, padR = 6, padB = 24, padT = 10;
+    // Both parts together are as high as one chart
+    const H = { top: 112, bottom: 78 }[part] || 190;
+    const W = 480, padL = 38, padR = 6, padB = part === 'top' ? 5 : 24, padT = title ? 22 : 10;
     const plotW = W - padL - padR, plotH = H - padB - padT;
     const known = series.flatMap((s) => s.values).filter((v) => v !== null);
-    const ticks = axisTicks(Math.max(...known), type === 'line' ? Math.min(...known) : 0);
+    const ticks = axisTicks(Math.max(...known), type === 'line' ? Math.min(...known) : 0, part === 'bottom' ? 2 : 4);
     const min = ticks[0], max = ticks[ticks.length - 1], step = Number((ticks[1] - ticks[0]).toPrecision(2));
     const slot = plotW / labels.length;
     const yFor = (v) => padT + plotH - ((Math.max(v, min) - min) / (max - min)) * plotH;
@@ -141,11 +146,17 @@ function renderAxisChart(containerId, { type, labels, ticksEvery, tickLabels, se
             fmtNumber(v, { maximumFractionDigits: digits, minimumFractionDigits: digits });
     });
 
+    if (title) svgEl('text', { class: 'title', x: padL, y: 12 }, svg).textContent = title;
+
     if (type === 'line') {
         const x = (i) => padL + (i + 0.5) * slot;
         for (const s of series) {
-            const points = s.values.map((v, i) => (v === null ? null : [x(i), yFor(v)])).filter(Boolean);
-            svgEl('polyline', { class: 'line ' + s.className, points: points.map((p) => p.join(',')).join(' ') }, svg);
+            const points = s.values.map((v, i) => (v === null ? null : [x(i), yFor(v), i])).filter(Boolean);
+            // Dashed across months without a value: nothing was measured there
+            points.slice(1).forEach(([x2, y2, i], k) => {
+                const [x1, y1, before] = points[k];
+                svgEl('line', { class: 'line ' + s.className + (i - before > 1 ? ' gap' : ''), x1, y1, x2, y2 }, svg);
+            });
             points.forEach(([cx, cy]) => svgEl('circle', { class: 'dot ' + s.className, cx, cy, r: 2.5 }, svg));
         }
     } else {
@@ -164,14 +175,14 @@ function renderAxisChart(containerId, { type, labels, ticksEvery, tickLabels, se
     }
 
     labels.forEach((label, i) => {
-        if (i % ticksEvery === 0) {
+        if (part !== 'top' && i % ticksEvery === 0) {
             svgEl('text', { x: padL + (i + 0.5) * slot, y: H - padB + 12, 'text-anchor': 'middle' }, svg).textContent =
                 tickLabels[i];
         }
         // The whole column of a month reacts, not only the painted mark;
         // tapping works where there is no hover
         const hit = svgEl('rect', { class: 'hit', x: padL + i * slot, y: padT, width: slot, height: plotH }, svg);
-        const show = () => setCaption(caption.id, label + ' ·', series
+        const show = () => setCaption(caption.id, label + ' ·', describe ? describe(i) : series
             .map((s) => (series.length > 1 ? s.name + ': ' : '') + (s.values[i] === null ? '-' : format(s.values[i])))
             .join(' · '));
         hit.addEventListener('mouseenter', show);
@@ -188,6 +199,28 @@ function monthAxis(months) {
         tickLabels: months.map((key) => key.slice(5) + '/' + key.slice(2, 4)),
         ticksEvery: Math.max(1, Math.ceil(months.length / 12)),
     };
+}
+
+// Minutes are no kWh, so sessions billed by time get columns of their own
+// below the energy, and only if there are any.
+function renderEnergy(months, kwh, minutes, format, sum) {
+    const byTime = minutes.some(Boolean);
+    const text = (energy, time) => [...(energy || !time ? [format(energy)] : []), ...(time ? [fmtMinutes(time)] : [])].join(' + ');
+    const common = {
+        type: 'columns', ...monthAxis(months), describe: (i) => text(kwh[i], minutes[i]),
+        caption: { id: 'caption-kwh', label: t('chart_total'), value: text(sum(kwh), sum(minutes)) },
+    };
+    renderAxisChart('chart-kwh', {
+        ...common, format, part: byTime ? 'top' : undefined,
+        series: [{ name: t('chart_energy'), values: kwh, className: 'current' }],
+    });
+    document.getElementById('chart-minutes').hidden = !byTime;
+    if (byTime) {
+        renderAxisChart('chart-minutes', {
+            ...common, format: fmtMinutes, part: 'bottom', title: t('chart_minutes'),
+            series: [{ name: t('chart_minutes'), values: minutes, className: 'by-time' }],
+        });
+    }
 }
 
 // ---------- year over year ----------
@@ -425,18 +458,21 @@ function renderCharts(filtered, acrossYears) {
     const months = monthsOf(data);
     const suffix = currency ? ' (' + currency + ')' : '';
 
-    const monthly = (id, name, items, valueFn, unit, className) => {
+    const perMonth = (items, valueFn) => {
         const sums = sumBy(items, (item) => monthKey(item.date), valueFn);
-        const values = months.map((month) => sums.get(month) || 0);
-        const format = (v) => fmtNumber(v, { maximumFractionDigits: 2 }) + ' ' + unit;
-        renderAxisChart('chart-' + id, {
-            type: 'columns', ...monthAxis(months), format, series: [{ name, values, className }],
-            caption: { id: 'caption-' + id, label: t('chart_total'), value: format(values.reduce((a, b) => a + b, 0)) },
-        });
+        return months.map((month) => sums.get(month) || 0);
     };
-    monthly('kwh', t('chart_energy'), charging, (item) => item.energy_kwh || 0, 'kWh', 'current');
-    monthly('cost', t('chart_cost'), data.filter((item) => (item.currency || '') === currency),
-        (item) => item.total_cost || 0, currency, 'cost');
+    const sum = (values) => values.reduce((a, b) => a + b, 0);
+    const inUnit = (unit) => (v) => fmtNumber(v, { maximumFractionDigits: 2 }) + ' ' + unit;
+
+    renderEnergy(months, perMonth(charging, (item) => item.energy_kwh || 0),
+        perMonth(charging, (item) => minutesOf([item])), inUnit('kWh'), sum);
+    const costs = perMonth(data.filter((item) => (item.currency || '') === currency), (item) => item.total_cost || 0);
+    renderAxisChart('chart-cost', {
+        type: 'columns', ...monthAxis(months), format: inUnit(currency),
+        series: [{ name: t('chart_cost'), values: costs, className: 'cost' }],
+        caption: { id: 'caption-cost', label: t('chart_total'), value: inUnit(currency)(sum(costs)) },
+    });
     document.getElementById('chart-cost-title').textContent = t('chart_cost') + suffix;
     document.getElementById('chart-years-title').textContent = t('chart_years') + suffix;
     document.getElementById('chart-locations-title').textContent = t('chart_locations') + suffix;
