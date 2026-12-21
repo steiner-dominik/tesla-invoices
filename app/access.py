@@ -3,8 +3,8 @@
 import base64
 import hashlib
 import ipaddress
-import re
 import time
+from html.parser import HTMLParser
 
 # Home Assistant's ingress proxy and watchdog; everything else on the internal
 # network is another app, which has no business here (ingress requirement:
@@ -82,13 +82,36 @@ class LoginThrottle:
         self._failures.pop(client, None)
 
 
+class _InlineScripts(HTMLParser):
+    """Collects the scripts written into a page; the policy names their hash."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.scripts: list[str] = []
+        self._inside = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "script" and "src" not in dict(attrs):
+            self._inside = True
+            self.scripts.append("")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "script":
+            self._inside = False
+
+    def handle_data(self, data: str) -> None:
+        if self._inside:
+            self.scripts[-1] += data
+
+
 def security_headers(index_html: str) -> dict[str, str]:
     """For every response. SAMEORIGIN rather than DENY: Home Assistant shows
     the dashboard in a frame of its own origin, and so does the dashboard with
     its PDFs."""
+    page = _InlineScripts()
+    page.feed(index_html)
     scripts = " ".join(
-        "'sha256-" + base64.b64encode(hashlib.sha256(code.encode()).digest()).decode() + "'"
-        for code in re.findall(r"<script>(.*?)</script>", index_html, re.DOTALL)
+        "'sha256-" + base64.b64encode(hashlib.sha256(code.encode()).digest()).decode() + "'" for code in page.scripts
     )
     return {
         "X-Content-Type-Options": "nosniff",

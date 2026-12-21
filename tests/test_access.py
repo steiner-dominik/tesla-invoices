@@ -1,3 +1,6 @@
+import base64
+import hashlib
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -79,7 +82,9 @@ def test_security_headers_on_every_response(client):  # noqa: F811
     page = client.get("/")
     policy = page.headers["content-security-policy"]
     assert page.headers["x-frame-options"] == "SAMEORIGIN"  # not DENY: ingress is a frame
-    assert "'sha256-" in policy and "unsafe-inline" not in policy
+    inline = page.text.split("<script>")[1].split("</script>")[0]
+    digest = base64.b64encode(hashlib.sha256(inline.encode()).digest()).decode()
+    assert policy.count("'sha256-") == 1 and f"'sha256-{digest}'" in policy and "unsafe-inline" not in policy
     # Nothing the policy would block
     assert " style=" not in page.text and " onclick=" not in page.text
     pdf = client.get("/api/download/a.pdf?inline=true")
