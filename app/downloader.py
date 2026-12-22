@@ -1,9 +1,10 @@
 import logging
 import os
 import re
+import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -103,14 +104,6 @@ def metadata_from_filename(name: str) -> dict:
     }
 
 
-def _instant(value: Any) -> datetime | None:
-    """A timestamp independent of the time zone it was written in."""
-    try:
-        return datetime.fromisoformat(str(value)).astimezone(UTC)
-    except (ValueError, OverflowError):
-        return None
-
-
 class InvoiceDownloader:
     def __init__(self, config: Config, client: TeslaAPIClient, account_id: str = DEFAULT_ID):
         self.config = config
@@ -192,6 +185,7 @@ class InvoiceDownloader:
             )
 
         self.config.invoice_path.mkdir(parents=True, exist_ok=True)
+        self._label_stored_documents()
         vehicles = self.client.get_vehicles()
 
         def check(what: str, run: Callable[[], int]) -> bool:
@@ -289,7 +283,7 @@ class InvoiceDownloader:
         if meta.get("type") != "charging" or not name:
             return []
         keys: list[tuple] = []
-        if instant := _instant(meta.get("date")):
+        if instant := documents.instant(meta.get("date")):
             keys.append((name["owner"], name["rest"], instant))
         if meta.get("charge_session_id"):
             keys.append((name["owner"], name["rest"], str(meta["charge_session_id"])))
@@ -449,6 +443,23 @@ class InvoiceDownloader:
             document_type = self.document_type_from_pdf(local_pdf_path.read_bytes())
             self._write_metadata(local_json_path, {"document_type": document_type})
 
+    def _label_stored_documents(self) -> None:
+        """Tell invoices and internal documents of older versions apart.
+        Saving a document does that too, but Tesla no longer lists every
+        internal document it once handed out. Each PDF is read only once."""
+        for json_path in storage.sidecars(self.config.invoice_path):
+            meta = storage.read_json_cached(json_path)
+            pdf_path = json_path.with_suffix(".pdf")
+            if meta.get("type") != "charging" or "document_type" in meta or not pdf_path.is_file():
+                continue
+            try:
+                document_type = self.document_type_from_pdf(pdf_path.read_bytes())
+                if json_path.exists():  # not deleted in the meantime
+                    self._write_metadata(json_path, {"document_type": document_type})
+            except (OSError, storage.StorageError) as e:
+                logger.warning(f"Could not label {redact_vin(pdf_path.name)}: {e}")
+            time.sleep(0.01)  # reading PDFs holds the GIL; keeps /health responsive
+
     @staticmethod
     def _save_raw(pdf_path: Path, session: dict, invoice: dict) -> None:
         """Keep what Tesla reported about this document, for bug reports. A
@@ -528,7 +539,8 @@ class InvoiceDownloader:
         lists them per tier); how long the session took if they are missing."""
         if billed := sum(f.get("usageBase") or 0 for f in fees):
             return round(billed)
-        start, stop = _instant(session.get("chargeStartDateTime")), _instant(session.get("chargeStopDateTime"))
+        start = documents.instant(session.get("chargeStartDateTime"))
+        stop = documents.instant(session.get("chargeStopDateTime"))
         return round((stop - start).total_seconds() / 60) if start and stop and stop > start else 0
 
     @staticmethod

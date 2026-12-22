@@ -1,4 +1,14 @@
 <!-- https://developers.home-assistant.io/docs/apps/presentation#keeping-a-changelog -->
+## 2026.12.4
+
+Fix: in Portugal, charging sessions could still count twice after the update.
+Internal documents that Tesla no longer lists are now labelled too, and are
+matched with the invoice of their session. This happens by itself with the
+first sync after the update.
+
+If you update from 2026.12.0 or older, please read the breaking changes under
+2026.12.3 below.
+
 ## 2026.12.3
 
 - A filter opens again on the second click (Home Assistant app on the Mac).

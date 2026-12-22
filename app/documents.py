@@ -10,6 +10,7 @@ one of them may be added to a total.
 import re
 import unicodedata
 from collections.abc import Iterable
+from datetime import UTC, datetime
 from typing import Any
 
 INVOICE = "invoice"
@@ -45,24 +46,38 @@ def is_internal(meta: dict) -> bool:
     return meta.get("document_type") == INTERNAL
 
 
-def _session_key(meta: dict) -> tuple:
-    session_id = meta.get("charge_session_id")
-    if session_id:
-        return ("id", str(session_id))
-    # Saved before the session id was stored: documents of one session agree
-    # on all of these, down to the second.
-    return ("figures", *(meta.get(k) for k in ("vin", "date", "site_name", "energy_kwh", "total_cost", "currency")))
+def instant(value: Any) -> datetime | None:
+    """A timestamp independent of the time zone it was written in."""
+    try:
+        return datetime.fromisoformat(str(value)).astimezone(UTC)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _figures(meta: dict) -> tuple:
+    """What documents of one session agree on, down to the second. Not the
+    energy: older versions stored the minutes there if billed by time."""
+    return (instant(meta.get("date")), *(meta.get(k) for k in ("vin", "site_name", "total_cost", "currency")))
 
 
 def repeated_filenames(metas: Iterable[dict]) -> set[str]:
     """File names whose figures are already counted with another document of
     the same charging session. The session's invoice is the one that counts;
     an internal document only does if it is all there is."""
-    counted: dict[tuple, dict] = {}
-    repeated: set[str] = set()
     charging = [m for m in metas if m.get("type") == "charging" and m.get("filename") and m.get("date")]
+    # Sidecars from before the session id was stored get one with the next
+    # sync, but only if Tesla still lists the document. The others are matched
+    # by their figures, also with documents that do have the id.
+    ids = {_figures(m): str(m["charge_session_id"]) for m in charging if m.get("charge_session_id")}
+
+    def session_key(meta: dict) -> Any:
+        figures = _figures(meta)
+        return str(meta.get("charge_session_id") or "") or ids.get(figures, figures)
+
+    counted: dict[Any, dict] = {}
+    repeated: set[str] = set()
     for meta in sorted(charging, key=lambda m: (is_internal(m), m["filename"])):
-        if counted.setdefault(_session_key(meta), meta) is not meta:
+        if counted.setdefault(session_key(meta), meta) is not meta:
             repeated.add(meta["filename"])
     return repeated
 

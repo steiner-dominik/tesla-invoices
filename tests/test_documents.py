@@ -113,6 +113,45 @@ def test_sync_completes_sidecars_from_older_versions(config):
     assert (meta["document_type"], meta["charge_session_id"], meta["email_sent"]) == ("internal", "s1", 1)
 
 
+def test_internal_documents_tesla_no_longer_lists(client, config):  # noqa: F811
+    """home-assistant-apps#4: saved by 2026.12.0, then only the invoice was
+    still in Tesla's answer, so only that one was brought up to date."""
+    config.invoice_path = server.config.invoice_path
+    pdfs = _sync(config, _session())
+    for pdf in pdfs.values():
+        storage.update_json(
+            pdf.with_suffix(".json"),
+            {"meta_version": 3, "email_skipped": 1},
+            remove=("document_type", "charge_session_id", "charging_cost", "charging_minutes"),
+        )
+    storage.raw_path(pdfs["internal"]).unlink()
+    session = _session()
+    del session["invoices"][0]
+
+    _sync(config, session, pdfs={})
+
+    meta = json.loads(pdfs["internal"].with_suffix(".json").read_text())
+    assert (meta["document_type"], meta["meta_version"]) == ("internal", 3)
+    assert "charge_session_id" not in meta
+    result = client.get("/api/analytics").json()
+    assert result["summary"]["cost_by_currency"] == {"EUR": 9.87}
+    assert result["summary"]["total_kwh"] == 47.01
+    assert (result["summary"]["invoice_count"], result["summary"]["email_skipped_count"]) == (1, 1)
+
+
+def test_stored_documents_are_labelled_even_if_tesla_is_down(config):
+    sidecar = _sync(config, _session())["internal"].with_suffix(".json")
+    storage.update_json(sidecar, {}, remove=("document_type",))
+
+    class Down(DummyClient):
+        def get_vehicles(self):
+            raise RuntimeError("down")
+
+    with pytest.raises(RuntimeError):
+        InvoiceDownloader(config, Down([])).download_invoices()
+    assert json.loads(sidecar.read_text())["document_type"] == "internal"
+
+
 def test_raw_data_is_saved_without_private_ids(config):
     session = _session()
     raw_file = storage.raw_path(_sync(config, session)["internal"])
@@ -182,6 +221,17 @@ def test_repeated_filenames():
     assert repeated([_meta("a"), _meta("b", date="2026-12-13T14:00:00+00:00")]) == set()
     # Different sessions, even with equal figures
     assert repeated([_meta("a", charge_session_id="1"), _meta("b", charge_session_id="2")]) == set()
+    # Only one of them has the session id, in either order; the time zone may
+    # have changed in between, and minutes were once stored as energy
+    assert repeated([_meta("a"), _meta("b", charge_session_id="1")]) == {"b"}
+    assert repeated([_meta("a", document_type="internal"), _meta("b", charge_session_id="1")]) == {"a"}
+    assert repeated(
+        [
+            _meta("a", charge_session_id="1", energy_kwh=0),
+            _meta("b", date="2026-12-13T13:58:00+01:00", energy_kwh=28),
+        ]
+    ) == {"b"}
+    assert repeated([_meta("a", total_cost=1), _meta("b", charge_session_id="1")]) == set()
     # An internal document alone still counts; subscriptions are never sessions
     assert repeated([_meta("a", document_type="internal")]) == set()
     assert repeated([_meta("a", type="subscription"), _meta("b", type="subscription")]) == set()
