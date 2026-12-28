@@ -229,5 +229,22 @@
     "file_pdf": "PDF",
     "file_json": "Daten",
     "file_raw": "Rohdaten",
-    "file_other": "Öffnen"
+    "file_other": "Öffnen",
+    "debug_title": "Debug-Modus",
+    "debug_text": "Diese Prüfungen helfen bei Problemen, die der Entwickler nicht nachstellen kann. Starte die Prüfung, um die du gebeten wurdest, und poste ihren Bericht im GitHub-Issue. Sie lesen nur, und der Bericht beschreibt den Aufbau der Daten, nicht deine persönlichen Angaben. Schalte den Debug-Modus wieder aus, wenn du ihn nicht mehr brauchst.",
+    "debug_check_subscriptions": "Abo-Rechnungen suchen",
+    "debug_about_subscriptions": "Für welche Produkte (z. B. Premium-Konnektivität, FSD/TAD) Tesla Rechnungen hat.",
+    "debug_check_charging": "Lade-Rechnungen prüfen",
+    "debug_about_charging": "Wie Teslas Ladehistorie aussieht und ob sich eine Rechnung herunterladen lässt.",
+    "debug_check_connection": "Tesla-Verbindung prüfen",
+    "debug_about_connection": "Ob die Anmeldung funktioniert, ihre Berechtigungen und die Fahrzeugliste.",
+    "debug_check_stored": "Gespeicherte Rechnungen prüfen",
+    "debug_about_stored": "Was die App aus den gespeicherten Rechnungen gelesen hat. Fragt nicht bei Tesla an.",
+    "debug_running": "Wird geprüft… das kann ein paar Minuten dauern.",
+    "debug_failed": "Die Prüfung ist fehlgeschlagen: {error}",
+    "debug_report_text": "Kopiere diesen Bericht und füge ihn in das GitHub-Issue ein. Er sollte keine Namen, FINs, Orte, Datumsangaben oder Beträge von dir enthalten; bitte sieh ihn vor dem Posten durch.",
+    "debug_open_issues": "GitHub-Issues öffnen",
+    "debug_copy": "Bericht kopieren",
+    "debug_copied": "Kopiert.",
+    "debug_copy_failed": "Kopieren hat nicht funktioniert. Bitte markiere den Text und kopiere ihn."
 }

@@ -315,6 +315,18 @@
                     <dt data-i18n="status_last_success">Last success</dt><dd id="info-last-success">-</dd>
                 </dl>
             </div>
+
+            <div class="panel maint-section" id="debug-section" hidden>
+                <h3 data-i18n="debug_title">Debug mode</h3>
+                <p data-i18n="debug_text">
+                    These checks help to find problems the developer cannot reproduce. Run the one you
+                    were asked for and post its report in the GitHub issue. They only read, and the
+                    report describes the structure of the data, not your personal details. Turn debug
+                    mode off again when you no longer need it.
+                </p>
+                <ul id="debug-checks" class="debug-checks"></ul>
+                <span id="debug-status" class="maint-status" role="status"></span>
+            </div>
         </section>
     </main>
 
@@ -350,6 +362,22 @@
                 </div>
                 <div id="pdf-pane"><iframe id="pdf-modal-frame" title="Invoice PDF"></iframe></div>
                 <pre id="text-view" tabindex="0"></pre>
+            </div>
+        </div>
+    </dialog>
+
+    <dialog id="debug-modal" class="modal" aria-labelledby="debug-modal-title">
+        <div class="modal-box dialog-box report">
+            <div class="modal-head"><span class="title" id="debug-modal-title"></span></div>
+            <div class="dialog-body">
+                <p data-i18n="debug_report_text">Copy this report and paste it into the GitHub issue. It should contain no names, VINs, places, dates or amounts of yours; please look through it before posting it.</p>
+                <pre id="debug-report" tabindex="0"></pre>
+            </div>
+            <div class="dialog-actions">
+                <span id="debug-copy-status" class="maint-status" role="status"></span>
+                <a class="btn" href="https://github.com/steiner-dominik/tesla-invoices/issues" target="_blank" rel="noopener" data-i18n="debug_open_issues">Open GitHub issues</a>
+                <button id="debug-close" class="btn" type="button" data-i18n="pdf_close">Close</button>
+                <button id="debug-copy" class="btn primary" type="button" data-i18n="debug_copy">Copy report</button>
             </div>
         </div>
     </dialog>

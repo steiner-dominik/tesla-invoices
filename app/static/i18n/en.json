@@ -229,5 +229,22 @@
     "file_pdf": "PDF",
     "file_json": "Data",
     "file_raw": "Raw Data",
-    "file_other": "Open"
+    "file_other": "Open",
+    "debug_title": "Debug mode",
+    "debug_text": "These checks help to find problems the developer cannot reproduce. Run the one you were asked for and post its report in the GitHub issue. They only read, and the report describes the structure of the data, not your personal details. Turn debug mode off again when you no longer need it.",
+    "debug_check_subscriptions": "Scan subscription invoices",
+    "debug_about_subscriptions": "Which products (e.g. Premium Connectivity, FSD/TAD) Tesla has invoices for.",
+    "debug_check_charging": "Check charging invoices",
+    "debug_about_charging": "What Tesla's charging history looks like, and whether an invoice can be downloaded.",
+    "debug_check_connection": "Check Tesla connection",
+    "debug_about_connection": "Whether the login works, its permissions, and the car list.",
+    "debug_check_stored": "Check stored invoices",
+    "debug_about_stored": "What the app read from the invoices it has stored. Does not contact Tesla.",
+    "debug_running": "Checking… this can take a few minutes.",
+    "debug_failed": "The check failed: {error}",
+    "debug_report_text": "Copy this report and paste it into the GitHub issue. It should contain no names, VINs, places, dates or amounts of yours; please look through it before posting it.",
+    "debug_open_issues": "Open GitHub issues",
+    "debug_copy": "Copy report",
+    "debug_copied": "Copied.",
+    "debug_copy_failed": "Copying did not work. Please select the text and copy it."
 }

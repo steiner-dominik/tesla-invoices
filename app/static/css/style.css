@@ -431,6 +431,12 @@ button.action.danger:hover { background: var(--danger-soft-hover); }
 .maint-section h3 { margin: 0 0 0.35rem; font-size: 0.95rem; }
 .maint-section p { margin: 0 0 0.75rem; color: var(--muted); font-size: 0.85rem; }
 .maint-status { font-size: 0.8rem; color: var(--muted); margin-left: 0.5rem; }
+.offscreen { position: fixed; top: 0; left: -100vw; }
+.debug-checks { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.75rem; }
+.debug-checks li { display: flex; align-items: center; gap: 0.4rem 0.75rem; flex-wrap: wrap; font-size: 0.8rem; color: var(--muted); }
+.debug-checks li span { flex: 1 1 16rem; }
+#debug-status { margin: 0.75rem 0 0; display: block; }
+#debug-status:empty { display: none; }
 dl.sync-info { display: grid; grid-template-columns: auto 1fr; gap: 0.25rem 1rem; font-size: 0.85rem; margin: 0; }
 dl.sync-info dt { color: var(--muted); }
 dl.sync-info dd { margin: 0; overflow-wrap: anywhere; }
@@ -517,6 +523,10 @@ body.no-scroll { overflow: hidden; }
    null and make buttons appear dead. */
 .dialog-box { width: min(26rem, 100%); height: auto; max-height: 90vh; }
 .dialog-box.wide { width: min(34rem, 100%); }
+.dialog-box.report { width: min(52rem, 100%); }
+.dialog-box.report .dialog-body { display: flex; flex-direction: column; min-height: 0; }
+.dialog-box.report .dialog-actions { align-items: center; flex-wrap: wrap; }
+#debug-report { flex: 1; min-height: 8rem; margin: 0; padding: 0.75rem; overflow: auto; font-size: 0.75rem; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg); border: 1px solid var(--border); border-radius: 0.35rem; user-select: text; }
 .dialog-body { padding: 1rem 0.9rem; font-size: 0.875rem; overflow-y: auto; }
 .dialog-body p { margin: 0 0 0.75rem; white-space: pre-line; }
 .dialog-body p:last-child { margin-bottom: 0; }

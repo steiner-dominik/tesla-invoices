@@ -11,6 +11,7 @@ const API_SYNC_STATUS = 'api/sync';
 const API_FILES = 'api/files';
 const API_RESCAN = 'api/files/rescan';
 const API_SEND_SKIPPED = 'api/email/send-skipped';
+const API_DEBUG = 'api/debug';
 const API_AUTH_START = 'api/auth/login/start';
 const API_AUTH_COMPLETE = 'api/auth/login/complete';
 const API_AUTH_TOKEN = 'api/auth/token';
@@ -1437,6 +1438,7 @@ async function loadData(pending) {
         renderAccountState();
         renderDownloadsBanner();
         renderBlockedState();
+        renderDebugChecks();
         document.getElementById('app-version').textContent = summary.version || '';
         applyFilters();
     } catch (error) {
@@ -1731,6 +1733,105 @@ document.getElementById('rescan-btn').addEventListener('click', async () => {
         btn.disabled = false;
     }
 });
+
+// ---------- debug mode ----------
+
+// One button per check the server offers; it offers none unless debug mode is on.
+let debugRunning = false;
+function renderDebugChecks() {
+    const checks = summary.debug_checks || [];
+    document.getElementById('debug-section').hidden = !checks.length;
+    document.getElementById('debug-checks').replaceChildren(...checks.map((check) => {
+        const btn = document.createElement('button');
+        btn.className = 'btn';
+        btn.type = 'button';
+        btn.textContent = t('debug_check_' + check);
+        btn.disabled = debugRunning;
+        btn.addEventListener('click', () => runDebugCheck(check));
+        const text = document.createElement('span');
+        text.textContent = t('debug_about_' + check);
+        const item = document.createElement('li');
+        item.append(btn, text);
+        return item;
+    }));
+}
+
+async function runDebugCheck(check) {
+    const status = document.getElementById('debug-status');
+    debugRunning = true;
+    renderDebugChecks();
+    status.textContent = t('debug_running');
+    try {
+        let response = await apiFetch(API_DEBUG + '/' + check, { method: 'POST' });
+        if (response.status === 409) {
+            status.textContent = t('rescan_conflict');
+            return;
+        }
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        let state;
+        do {
+            await new Promise((resolve) => setTimeout(resolve, 1000));
+            response = await fetch(API_DEBUG);
+            if (!response.ok) throw new Error('HTTP ' + response.status);
+            state = await response.json();
+        } while (state.running);
+        if (!state.report) throw new Error('no report');
+        status.textContent = '';
+        showDebugReport(check, state.report);
+    } catch (error) {
+        console.error('Debug check failed:', error);
+        status.textContent = t('debug_failed', { error: error.message });
+    } finally {
+        debugRunning = false;
+        renderDebugChecks();
+    }
+}
+
+function showDebugReport(check, report) {
+    const modal = document.getElementById('debug-modal');
+    const copyBtn = document.getElementById('debug-copy');
+    const closeBtn = document.getElementById('debug-close');
+    const copied = document.getElementById('debug-copy-status');
+    document.getElementById('debug-modal-title').textContent = t('debug_check_' + check);
+    document.getElementById('debug-report').textContent = report;
+    copied.textContent = '';
+    const onCopy = async () => {
+        // As a code block, so GitHub keeps the indentation
+        const done = await copyText('```text\n' + report + '\n```\n', modal);
+        copied.textContent = t(done ? 'debug_copied' : 'debug_copy_failed');
+    };
+    const close = () => {
+        copyBtn.removeEventListener('click', onCopy);
+        closeBtn.removeEventListener('click', close);
+        closeModal();
+    };
+    const closeModal = openModal(modal, close);
+    copyBtn.addEventListener('click', onCopy);
+    closeBtn.addEventListener('click', close);
+    copyBtn.focus();
+}
+
+// Browsers offer the clipboard only to HTTPS pages and not in every frame;
+// this app is mostly opened over HTTP or inside Home Assistant.
+// ``within``: the open dialog, outside of which nothing can be selected.
+async function copyText(text, within) {
+    try {
+        await navigator.clipboard.writeText(text);
+        return true;
+    } catch (e) { /* the old way, then */ }
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.readOnly = true;
+    area.className = 'offscreen';
+    const focused = document.activeElement;
+    within.append(area);
+    area.select();
+    let done = false;
+    try { done = document.execCommand('copy'); } catch (e) { /* reported as failed */ }
+    area.remove();
+    if (focused) focused.focus();
+    return done;
+}
 
 async function deleteFile(filename) {
     const name = filename.toLowerCase();

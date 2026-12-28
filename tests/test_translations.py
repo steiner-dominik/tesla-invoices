@@ -72,3 +72,10 @@ def test_scripts_only_use_known_keys():
     assert keys, "the scripts should call t()"
     missing = sorted({k for k in keys if not k.endswith("_") and k not in en})
     assert not missing, f"a script uses translation keys missing from en.json: {missing}"
+
+
+def test_every_debug_check_has_a_button_text():
+    from app.diagnostics import CHECKS
+
+    en = _translations("en")
+    assert [k for c in CHECKS for k in (f"debug_check_{c}", f"debug_about_{c}") if k not in en] == []

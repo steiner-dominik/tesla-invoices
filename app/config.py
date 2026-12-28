@@ -115,6 +115,9 @@ class Config:
     # local names; "*" allows all. See access.py.
     allowed_hosts: tuple[str, ...] = ()
 
+    # Shows the checks of diagnostics.py on the Maintenance tab and logs more
+    debug_mode: bool = False
+
     # Optional login for the standalone web UI (BASIC_AUTH_USER/_PASS).
     # The HA app never sets these: ingress already authenticates.
     basic_auth_user: str = ""
@@ -172,6 +175,7 @@ class Config:
             env_refresh_token=options.get("refresh_token", ""),
             publish_entities=_to_bool(options.get("publish_entities"), "publish_entities", True),
             entity_prefix=options.get("entity_prefix") or "tesla_invoices",
+            debug_mode=_to_bool(options.get("debug_mode"), "debug_mode", False),
             # The HA app intentionally has no access_token option: the refresh
             # token is all that's needed (access tokens are obtained/rotated
             # automatically and persisted in /data). Only the standalone
@@ -226,6 +230,7 @@ class Config:
             allowed_hosts=tuple(
                 h.strip().lower() for h in os.environ.get("ALLOWED_HOSTS", "").split(",") if h.strip()
             ),
+            debug_mode=_to_bool(os.environ.get("DEBUG_MODE"), "DEBUG_MODE", False),
             basic_auth_user=os.environ.get("BASIC_AUTH_USER", ""),
             basic_auth_pass=os.environ.get("BASIC_AUTH_PASS", ""),
         )
