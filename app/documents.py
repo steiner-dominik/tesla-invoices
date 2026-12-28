@@ -28,6 +28,9 @@ _INTERNAL_PATTERNS = (
     ),
 )
 
+# What a subscription is for, in emails and exports (the dashboard translates)
+PRODUCT_NAMES = {"connectivity": "Premium Connectivity", "fsd": "FSD / TAD"}
+
 # Identifies the car or the Tesla account and says nothing about the document.
 _PRIVATE_KEYS = {"vin", "din", "payoruid", "uid"}
 
@@ -44,6 +47,15 @@ def classify(text: str) -> str:
 
 def is_internal(meta: dict) -> bool:
     return meta.get("document_type") == INTERNAL
+
+
+def product_name(meta: dict) -> str:
+    """"" for anything but a subscription. Metadata without a product is from
+    before it was stored: only Premium Connectivity was fetched then."""
+    if meta.get("type") != "subscription":
+        return ""
+    product = str(meta.get("product") or "connectivity")
+    return PRODUCT_NAMES.get(product, product)
 
 
 def instant(value: Any) -> datetime | None:

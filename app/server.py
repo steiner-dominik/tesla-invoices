@@ -9,6 +9,7 @@ import random
 import re
 import secrets
 import time
+from collections.abc import Iterable
 from contextlib import asynccontextmanager, suppress
 from datetime import date, datetime, timedelta
 from enum import StrEnum
@@ -23,7 +24,15 @@ from starlette.background import BackgroundTask
 from starlette.middleware.gzip import GZipMiddleware
 
 from app import access, auth, deletions, diagnostics, documents, entities, storage, upgrade
-from app.accounts import DEFAULT_ID, Account, AccountError, AccountRegistry, account_id_for_sub, clean_name
+from app.accounts import (
+    DEFAULT_ID,
+    Account,
+    AccountError,
+    AccountRegistry,
+    account_id_for_sub,
+    clean_name,
+    clean_recipients,
+)
 from app.alerts import FailureAlerts
 from app.api import TeslaAPIClient, TeslaAuthError, TeslaLoginRejected, TokenManager
 from app.config import Config
@@ -87,7 +96,14 @@ def _init_accounts() -> None:
 
 
 _init_accounts()
-emailer = EmailExporter(config)
+
+
+def _account_recipient(account_id: str) -> str:
+    account = registry.get(account_id)
+    return account.email_to if account else ""
+
+
+emailer = EmailExporter(config, _account_recipient)
 alerts = FailureAlerts(config, emailer)
 
 # Set by the Dockerfile in release images
@@ -532,6 +548,8 @@ def _account_states() -> list[dict[str, Any]]:
         {
             "id": a.id,
             "name": a.name,
+            # Its own recipient, if it has one
+            "email_to": a.email_to,
             "connected": _downloader_for(a).client.token_manager.has_token(),
             "last_result": _sync_state["accounts"].get(a.id),
             "needs_login": a.id in _sync_state["needs_login"],
@@ -1007,19 +1025,30 @@ async def auth_set_refresh_token(payload: RefreshTokenRequest) -> dict[str, str]
     return await _connect(target, lambda tm: tm.set_refresh_token(token))
 
 
-class RenameRequest(BaseModel):
-    name: str
+class AccountRequest(BaseModel):
+    """What to change; anything left out stays as it is."""
+
+    name: str | None = None
+    # Where the account's invoices are emailed to; "" for the configured recipient
+    email_to: str | None = None
 
 
 @app.patch("/api/accounts/{account_id}")
-async def rename_account(account_id: str, payload: RenameRequest) -> dict[str, str]:
-    if account_id != DEFAULT_ID and not clean_name(payload.name):
+async def change_account(account_id: str, payload: AccountRequest) -> dict[str, str]:
+    if payload.name is not None and account_id != DEFAULT_ID and not clean_name(payload.name):
         raise HTTPException(status_code=422, detail="An added account needs a name")
     try:
-        registry.rename(account_id, payload.name)
+        email_to = None if payload.email_to is None else clean_recipients(payload.email_to)
+    except AccountError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    try:
+        if payload.name is not None:
+            registry.rename(account_id, payload.name)
+        if email_to is not None:
+            registry.set_recipient(account_id, email_to)
     except AccountError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
-    return {"status": "renamed"}
+    return {"status": "changed"}
 
 
 @app.delete("/api/accounts/{account_id}")
@@ -1126,10 +1155,13 @@ class EmailRequest(BaseModel):
 _sending: set[str] = set()
 
 
-def _validated_recipient(payload: EmailRequest | None) -> str:
+def _validated_recipient(payload: EmailRequest | None, pdfs: Iterable[Path] = ()) -> str:
+    """The recipient asked for; else where all of ``pdfs`` are meant to go."""
     if not emailer.is_configured:
         raise HTTPException(status_code=400, detail="Email is not configured (from/mailserver missing)")
-    recipient = ((payload.to if payload else None) or config.email_to).strip()
+    meant_for = {emailer.recipient_for(storage.read_json(p.with_suffix(".json"))) for p in pdfs}
+    default = meant_for.pop() if len(meant_for) == 1 else config.email_to
+    recipient = ((payload.to if payload else None) or default).strip()
     if "@" not in recipient:
         raise HTTPException(status_code=422, detail="Recipient must be a valid email address")
     return recipient
@@ -1152,10 +1184,18 @@ async def email_test(payload: EmailRequest | None = None) -> dict[str, str]:
 @app.post("/api/email/send-skipped")
 async def email_skipped_invoices(payload: EmailRequest | None = None) -> dict[str, Any]:
     """Send all invoices flagged ``email_skipped`` as a combined export
-    (batched into a few emails instead of one per invoice)."""
-    recipient = _validated_recipient(payload)
+    (batched into a few emails instead of one per invoice): to ``to``, or
+    without it each account's to its recipient."""
+    to = payload.to if payload else None
+    recipients = [] if to else await asyncio.to_thread(emailer.backlog_recipients)
+    if recipients:
+        for one in recipients:
+            _validated_recipient(EmailRequest(to=one))
+        recipient = ", ".join(recipients)
+    else:
+        recipient = _validated_recipient(payload)
     try:
-        result = await asyncio.to_thread(emailer.send_skipped, recipient)
+        result = await asyncio.to_thread(emailer.send_skipped, recipient if to else None)
     except Exception as e:
         logger.error(f"Combined email export failed: {e}")
         raise HTTPException(status_code=502, detail=f"Sending failed: {e}") from e
@@ -1169,8 +1209,8 @@ class SelectionEmailRequest(EmailRequest):
 @app.post("/api/email/selection")
 async def email_selection(payload: SelectionEmailRequest) -> dict[str, Any]:
     """Send several invoices together, batched into as few emails as fit."""
-    recipient = _validated_recipient(payload)
     pdfs = [_resolve_invoice_file(name, (".pdf",)) for name in dict.fromkeys(payload.filenames)]
+    recipient = _validated_recipient(payload, pdfs)
     if not pdfs:
         raise HTTPException(status_code=422, detail="No invoices selected")
     if _sending.intersection(p.name for p in pdfs):
@@ -1192,7 +1232,7 @@ async def email_invoice(filename: str, payload: EmailRequest | None = None) -> d
     """Manually send one invoice PDF; body ``{"to": …}`` overrides the
     configured recipient (the UI pre-populates it with the config default)."""
     file_path = _resolve_invoice_file(filename, (".pdf",))
-    recipient = _validated_recipient(payload)
+    recipient = _validated_recipient(payload, [file_path])
     if file_path.name in _sending:
         raise HTTPException(status_code=409, detail="This invoice is being sent already")
     _sending.add(file_path.name)
@@ -1316,6 +1356,7 @@ def _build_csv(style: CsvStyle = CsvStyle.PLAIN, only: set[str] | None = None) -
         "filename",
         "document_type",
         "charging_minutes",
+        "product",
     ]
     # Unreadable/corrupt sidecars come back empty (already logged)
     metas = [m for m in map(storage.read_json_cached, storage.sidecars(config.invoice_path)) if m]
@@ -1325,6 +1366,7 @@ def _build_csv(style: CsvStyle = CsvStyle.PLAIN, only: set[str] | None = None) -
         if only is not None and meta.get("filename") not in only:
             continue
         row = {field: _csv_safe(meta.get(field, "")) for field in fields}
+        row["product"] = documents.product_name(meta)
         if meta.get("filename") in repeated:
             # Summing the columns must not count a charging session twice
             row["energy_kwh"] = row["total_cost"] = row["charging_minutes"] = ""

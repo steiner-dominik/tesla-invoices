@@ -76,8 +76,10 @@ def test_scripts_only_use_known_keys():
 
 def test_every_subscription_product_has_a_name():
     from app.api import SUBSCRIPTION_PRODUCTS
+    from app.documents import PRODUCT_NAMES
 
     en = _translations("en")
+    assert set(SUBSCRIPTION_PRODUCTS.values()) == set(PRODUCT_NAMES)
     assert [p for p in SUBSCRIPTION_PRODUCTS.values() if f"product_{p}" not in en] == []
 
 

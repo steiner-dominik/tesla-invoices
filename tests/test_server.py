@@ -1,3 +1,5 @@
+import json as jsonlib
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -234,7 +236,7 @@ def test_send_skipped_endpoint(client, monkeypatch):
     response = client.post("/api/email/send-skipped")
     assert response.status_code == 200
     assert response.json() == {"status": "sent", "to": "b@example.com", "sent": 3, "emails": 1}
-    assert calls == ["b@example.com"]
+    assert calls == [None]  # each to the recipient of its account
 
     # Custom recipient overrides the configured default
     response = client.post("/api/email/send-skipped", json={"to": "custom@example.com"})
@@ -1029,3 +1031,46 @@ def test_debug_check_is_one_of_the_fixed_ones_and_runs_alone(client, monkeypatch
     assert client.post("/api/debug/subscriptions").status_code == 409
     bare = TestClient(server.app)  # a cross-site form POST
     assert bare.post("/api/debug/subscriptions").status_code == 403
+
+
+def test_csv_names_the_subscription(client):
+    import csv
+    import io
+
+    for name, meta in {
+        "a": {"type": "subscription", "product": "fsd"},
+        "b": {"type": "subscription"},  # from before the product was stored
+        "c": {"type": "charging"},
+    }.items():
+        (server.config.invoice_path / f"{name}.json").write_text(jsonlib.dumps({**meta, "filename": name}))
+    rows = csv.DictReader(io.StringIO(client.get("/api/export.csv").text))
+    assert rows.fieldnames[-1] == "product"
+    assert {r["filename"]: r["product"] for r in rows} == {"a": "FSD / TAD", "b": "Premium Connectivity", "c": ""}
+
+
+def test_account_recipient_is_set_shown_and_used(client, monkeypatch):
+    for key, value in {"email_server": "mail", "email_from": "a@example.com", "email_to": "b@example.com"}.items():
+        monkeypatch.setattr(server.config, key, value)
+    url = "/api/accounts/default"
+    assert client.patch(url, json={"name": "Pedro"}).status_code == 200
+    assert client.patch(url, json={"email_to": "nobody"}).status_code == 422
+    assert client.patch("/api/accounts/nope", json={"email_to": "p@example.org"}).status_code == 404
+    assert client.patch(url, json={"email_to": "p@example.org"}).status_code == 200
+    account = client.get("/api/analytics").json()["summary"]["accounts"][0]
+    assert (account["name"], account["email_to"]) == ("Pedro", "p@example.org")
+
+    (server.config.invoice_path / "a.pdf").write_bytes(b"%PDF")
+    (server.config.invoice_path / "a.json").write_text('{"type": "charging", "email_skipped": 1}')
+    sent = []
+    monkeypatch.setattr(server.emailer, "send_single", lambda path, to: sent.append(to))
+    monkeypatch.setattr(server.emailer, "send_selection", lambda paths, to: sent.append(to) or {})
+    monkeypatch.setattr(server.emailer, "send_skipped", lambda to: {})
+    client.post("/api/email/a.pdf")
+    client.post("/api/email/a.pdf", json={"to": "else@example.org"})
+    client.post("/api/email/selection", json={"filenames": ["a.pdf"]})
+    assert sent == ["p@example.org", "else@example.org", "p@example.org"]
+    # Works without a configured recipient if the account has its own
+    monkeypatch.setattr(server.config, "email_to", "")
+    assert client.post("/api/email/send-skipped").json()["to"] == "p@example.org"
+    client.patch(url, json={"email_to": ""})
+    assert client.post("/api/email/send-skipped").status_code == 422

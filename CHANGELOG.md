@@ -1,4 +1,28 @@
 <!-- https://developers.home-assistant.io/docs/apps/presentation#keeping-a-changelog -->
+## 2026.12.7
+
+New: invoices of the FSD subscription (in Europe: TAD, Tesla Assisted Driving).
+Thanks to @DandeMC, who found out how Tesla lists them.
+
+- There is nothing to do: the first start after the update runs one full sync in
+  the background, which also fetches older FSD invoices.
+- If you have both subscriptions, the list shows which one an invoice is for, and
+  the type filter can show just one of them.
+- The CSV export has a new last column `product`.
+- Emails say which subscription an invoice is for, also in the subject
+  ("Tesla invoice - 2026-12-01 - Subscription - FSD / TAD - 99.00 EUR"). Check
+  your mail rules if they look for the exact subject.
+- If you use the email export: FSD invoices of this and last month are emailed
+  after the update, older ones go to the email backlog.
+
+Only subscriptions are covered, not FSD bought once. TAD Basics may follow; if you
+have it, please run "Scan subscription invoices" in debug mode and open an issue.
+
+Also new: every Tesla account can have its own email recipient (**Maintenance →
+Email recipient**), e.g. if you and your partner use one installation. Accounts
+without one keep using `EMAIL_TO`. The email backlog is sent separately, each
+account's invoices to its recipient.
+
 ## 2026.12.6
 
 - Preparation for more subscriptions such as FSD (TAD): the details of a

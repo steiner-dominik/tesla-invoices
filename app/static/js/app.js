@@ -168,6 +168,19 @@ const ROWS_STEP = 50;
 let visibleRows = ROWS_STEP;
 // Files being emailed: the table is rebuilt while a slow send is running
 const sending = new Set();
+
+// Where the invoices are meant to go: their account's own recipient, or the
+// configured one. Nothing to suggest if they go to different ones.
+function recipientsOf(items) {
+    return [...new Set(items.map((item) => {
+        const account = accounts().find((a) => a.id === rowAccount(item));
+        return (account && account.email_to) || summary.email_default_to || '';
+    }))];
+}
+function recipientFor(items) {
+    const found = recipientsOf(items);
+    return found.length === 1 ? found[0] : '';
+}
 // File names of the ticked invoices; only ever ones the filters show
 const selected = new Set();
 let lastTicked = ''; // for ticking a range with Shift
@@ -195,8 +208,13 @@ function isInternal(item) {
 
 // What a subscription is for. Invoices from before this was stored can only
 // be Premium Connectivity, the one subscription the app fetched then.
-function productName(item) {
-    return item.type === 'subscription' ? t('product_' + (item.product || 'connectivity')) : '';
+const product = (item) => item.type === 'subscription' ? item.product || 'connectivity' : '';
+const productName = (item) => product(item) && t('product_' + product(item));
+
+// Only with several of them there is something to tell apart
+function products() {
+    const found = [...new Set(allData.map(product).filter(Boolean))].sort();
+    return found.length > 1 ? found : [];
 }
 
 // Documents of one charging session all carry its cost and energy; the
@@ -314,7 +332,8 @@ function filteredData(anyYear = false) {
         if (!anyYear && filters.year && !(item.date || '').startsWith(filters.year)) return false;
         if (!matchesAccount(item)) return false;
         if (filters.vehicle && rowVehicle(item) !== filters.vehicle) return false;
-        if (filters.type && item.type !== filters.type) return false;
+        // "subscription", or one product: "subscription-fsd"
+        if (filters.type && ![item.type, item.type + '-' + product(item)].includes(filters.type)) return false;
         if (filters.email && emailStatus(item) !== filters.email) return false;
         if (q) {
             const haystack = [rowLocation(item), item.description, productName(item), rowVehicle(item), item.type,
@@ -334,6 +353,7 @@ function rerenderAll() {
     renderAccountState();
     renderDownloadsBanner();
     renderBlockedState();
+    renderDebugChecks();
     applyFilters();
     if (filesLoaded) loadFiles(true);
 }
@@ -595,7 +615,7 @@ document.getElementById('selection-email').addEventListener('click', async (e) =
         title: t('dlg_email_title'),
         message: t('dlg_email_selection', { n: filenames.length }),
         okLabel: t('btn_send'),
-        input: { type: 'email', value: summary.email_default_to || '', placeholder: 'recipient@example.com' },
+        input: { type: 'email', value: recipientFor(selectedItems()), placeholder: 'recipient@example.com' },
         validate: validEmail,
     });
     if (result === null) return; // cancelled
@@ -671,6 +691,7 @@ function renderTable(data) {
     }
 
     const sorted = sortedData(data);
+    const severalProducts = products().length > 0;
 
     document.querySelectorAll('th.sortable').forEach((th) => {
         const active = th.dataset.sort === sort.key;
@@ -726,7 +747,7 @@ function renderTable(data) {
         tr.appendChild(cell(rowVehicle(item) || t('unknown'), 'vehicle'));
 
         const typeTd = cell('', 'type');
-        const typeText = item.type ? t('type_' + item.type) : '-';
+        const typeText = (severalProducts && productName(item)) || (item.type ? t('type_' + item.type) : '-');
         typeTd.append(badge(isCharging ? 'charging' : 'subscription', typeText, productName(item)));
         if (isInternal(item)) typeTd.append(' ', badge('internal', t('doc_internal')));
         const mailed = summary.email_configured ? emailStatus(item) : '';
@@ -1013,7 +1034,7 @@ async function emailInvoice(filename) {
         title: t('dlg_email_title'),
         message: t('dlg_email_msg', { file: filename }),
         okLabel: t('btn_send'),
-        input: { type: 'email', value: summary.email_default_to || '', placeholder: 'recipient@example.com' },
+        input: { type: 'email', value: recipientFor(allData.filter((item) => item.filename === filename)), placeholder: 'recipient@example.com' },
         validate: validEmail,
     });
     if (result === null) return; // cancelled
@@ -1061,6 +1082,12 @@ function renderAccountState() {
         state.textContent = !account.connected ? t('account_disconnected')
             : failed ? t('account_sync_failed', { error: account.last_result }) : t('account_connected');
         li.append(name, state);
+        if (account.email_to) {
+            const recipient = document.createElement('span');
+            recipient.className = 'account-recipient';
+            recipient.textContent = t('account_emails_to', { to: account.email_to });
+            li.append(recipient);
+        }
 
         const button = (label, onClick) => {
             const b = document.createElement('button');
@@ -1073,6 +1100,7 @@ function renderAccountState() {
         button(account.connected ? t('account_reconnect') : t('account_connect'),
             () => startAuth(statusEl, { account: account.id }));
         button(t('account_rename'), () => renameAccount(account));
+        if (summary.email_configured) button(t('account_recipient'), () => changeRecipient(account));
         if (account.id !== 'default') button(t('account_remove'), () => removeAccount(account));
         return li;
     }));
@@ -1085,11 +1113,24 @@ async function renameAccount(account) {
         input: { value: account.name, placeholder: t('account_name_placeholder') },
         validate: (v) => (v || account.id === 'default' ? '' : t('account_name_required')),
     });
-    if (!result) return;
+    if (result) await changeAccount(account, { name: result.value });
+}
+
+async function changeRecipient(account) {
+    const result = await showDialog({
+        title: t('account_recipient'),
+        message: t('account_recipient_text', { name: accountLabel(account), to: summary.email_default_to || '–' }),
+        input: { value: account.email_to || '', placeholder: 'recipient@example.com' },
+        validate: (v) => (v ? validEmail(v) : ''),
+    });
+    if (result) await changeAccount(account, { email_to: result.value });
+}
+
+async function changeAccount(account, changes) {
     const response = await apiFetch('api/accounts/' + encodeURIComponent(account.id), {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: result.value }),
+        body: JSON.stringify(changes),
     });
     if (!response.ok) {
         const body = await response.json().catch(() => ({}));
@@ -1259,6 +1300,12 @@ function populateFilterOptions() {
     vehicles.forEach((v) => vehicleSel.appendChild(new Option(v, v)));
     if ([...vehicleSel.options].some((o) => o.value === currentVehicle)) vehicleSel.value = currentVehicle;
 
+    const typeSel = document.getElementById('filter-type');
+    const currentType = typeSel.value;
+    typeSel.querySelectorAll('[value^="subscription-"]').forEach((option) => option.remove());
+    products().forEach((p) => typeSel.appendChild(new Option('– ' + t('product_' + p), 'subscription-' + p)));
+    typeSel.value = [...typeSel.options].some((o) => o.value === currentType) ? currentType : '';
+
     document.getElementById('filter-email').hidden = !summary.email_configured;
     if (!summary.email_configured) document.getElementById('filter-email').value = '';
 
@@ -1266,6 +1313,7 @@ function populateFilterOptions() {
     // to "all" above: filter by what the lists show, not by what they showed.
     filters.year = yearSel.value;
     filters.vehicle = vehicleSel.value;
+    filters.type = typeSel.value;
     filters.email = document.getElementById('filter-email').value;
 }
 
@@ -1671,12 +1719,15 @@ document.getElementById('allow-deleted-btn').addEventListener('click', async () 
 document.getElementById('send-skipped-btn').addEventListener('click', async () => {
     const btn = document.getElementById('send-skipped-btn');
     const status = document.getElementById('send-skipped-status');
+    const recipients = recipientsOf(allData.filter((item) => emailStatus(item) === 'skipped'));
+    // Several: every account's invoices go to its own, never all to one
+    const each = recipients.length > 1 && recipients.every((to) => to);
     const result = await showDialog({
         title: t('maint_backlog_title'),
-        message: t('dlg_backlog_msg'),
+        message: each ? t('dlg_backlog_each', { list: recipients.join('\n') }) : t('dlg_backlog_msg'),
         okLabel: t('btn_send'),
-        input: { type: 'email', value: summary.email_default_to || '', placeholder: 'recipient@example.com' },
-        validate: validEmail,
+        input: each ? null : { type: 'email', value: recipients.length === 1 ? recipients[0] : '', placeholder: 'recipient@example.com' },
+        validate: each ? null : validEmail,
     });
     if (result === null) return; // cancelled
     btn.disabled = true;
@@ -1686,7 +1737,7 @@ document.getElementById('send-skipped-btn').addEventListener('click', async () =
         const response = await apiFetch(API_SEND_SKIPPED, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ to: result.value }),
+            body: JSON.stringify(each ? {} : { to: result.value }),
         });
         const body = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(body.detail || ('HTTP ' + response.status));

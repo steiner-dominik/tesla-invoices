@@ -41,9 +41,23 @@ OPTION_CODE_SUBSCRIPTION = "$CPF1"
 # with the invoice. The order matters. Tesla answers a code it does not know
 # with the invoices of $CPF1 (seen 2026-12), so $CPF1 comes first and an
 # invoice belongs to the first code that lists it.
-# To add one: a line here, its "product_…" text in static/i18n, and a new
-# METADATA_VERSION, which makes every installation fetch the older invoices.
-SUBSCRIPTION_PRODUCTS = {OPTION_CODE_SUBSCRIPTION: "connectivity"}
+# To add one: a line here, its name in documents.PRODUCT_NAMES and as
+# "product_…" in static/i18n, and a new METADATA_VERSION, which makes every
+# installation fetch the older invoices.
+SUBSCRIPTION_PRODUCTS = {
+    OPTION_CODE_SUBSCRIPTION: "connectivity",
+    # Full Self-Driving (Supervised), in Europe Tesla Assisted Driving.
+    # Confirmed with a German account (issue 29); an account without it gets
+    # an empty list.
+    "$APF2": "fsd",
+    # UNCONFIRMED, therefore not asked for: "$APPB" is probably TAD Basics (sold
+    # as Enhanced Autopilot before). On an account without it, it was answered
+    # like $APF2, with an empty list, while all other codes tried got the
+    # invoices of $CPF1. To confirm it, someone who pays for TAD Basics has to
+    # run "Scan subscription invoices" in debug mode, which tries this code: it
+    # must list invoices of its own, and "product codes named there" says which
+    # code Tesla itself uses.
+}
 AUTH_HOST = "https://auth.tesla.com"
 AUTH_URL = f"{AUTH_HOST}/oauth2/v3/token"
 PRODUCTS_URL = "https://owner-api.teslamotors.com/api/1/products?orders=1"
@@ -224,7 +238,12 @@ class TeslaLoginRejected(TeslaAuthError):
 
 
 class TeslaAPIError(Exception):
-    pass
+    @property
+    def refused(self) -> bool:
+        """Tesla understood the request and has nothing for it, as opposed to
+        an outage or a problem with the login."""
+        response = getattr(self.__cause__, "response", None)
+        return getattr(response, "status_code", None) in (400, 404)
 
 
 @dataclass
