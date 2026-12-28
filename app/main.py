@@ -103,6 +103,11 @@ def main() -> None:
         logger.error(f"Configuration error: {e}")
         sys.exit(1)
 
+    if config.debug_mode:
+        # Only the app's own messages: those of the libraries hold whole requests
+        logging.getLogger("app").setLevel(logging.DEBUG)
+        logger.warning("Debug mode is on: the checks for bug reports are at the bottom of the Maintenance tab")
+
     import uvicorn
 
     # PORT is only for standalone deployments; the HA app ingress expects

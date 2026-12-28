@@ -144,3 +144,12 @@ def test_example_env_file_is_valid(monkeypatch):
 def test_email_security_is_validated(tmp_path):
     with pytest.raises(ConfigurationError, match="email security"):
         make_config(tmp_path, email_security="ssl3")
+
+
+def test_debug_mode_switch(tmp_path, monkeypatch):
+    options = tmp_path / "options.json"
+    options.write_text(json.dumps({}))
+    assert Config.from_ha(options).debug_mode is False and Config.from_env().debug_mode is False
+    options.write_text(json.dumps({"debug_mode": True}))
+    monkeypatch.setenv("DEBUG_MODE", "true")
+    assert Config.from_ha(options).debug_mode is True and Config.from_env().debug_mode is True

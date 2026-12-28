@@ -1,4 +1,16 @@
 <!-- https://developers.home-assistant.io/docs/apps/presentation#keeping-a-changelog -->
+## 2026.12.5
+
+New: a debug mode for problems that only show up with your car, country or
+subscription. With `DEBUG_MODE=true`, the bottom of the Maintenance tab has
+checks whose reports you can post in a GitHub issue. They only read, and leave
+out names, VINs, places, dates and amounts. Nothing changes while it is off.
+
+If you have FSD (TAD in Europe): "Scan subscription invoices" shows whether
+Tesla offers invoices for it, which the app cannot download yet.
+
+Also updates FastAPI and pypdf.
+
 ## 2026.12.4
 
 Fix: in Portugal, charging sessions could still count twice after the update.

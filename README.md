@@ -164,6 +164,7 @@ sign in from the dashboard.
 | `ALLOWED_HOSTS` | – | Domains the web UI may be opened under, comma-separated (`*.example.org` works, `*` allows all). Only needed without a login; IP addresses and local names always work |
 | `PUID` / `PGID` | – | User and group id that own the files in the mounted folders, e.g. your own on a NAS |
 | `PORT` | `9000` | Web UI port |
+| `DEBUG_MODE` | `false` | Show checks for bug reports on the Maintenance tab, and log more (see [Reporting a problem](#-reporting-a-problem)) |
 | `INVOICE_PATH` | `/opt/tesla-invoices/invoices` | Where PDFs and metadata are stored |
 | `ACCESS_TOKEN_PATH` / `REFRESH_TOKEN_PATH` | `/opt/tesla-invoices/secrets/…` | Token file locations |
 
@@ -210,6 +211,7 @@ The dashboard is a thin client over a small REST API you can use directly:
 | `POST /api/auth/login/complete` | Finish the login (JSON body `{"callback_url": "…"}`) and store the token |
 | `POST /api/auth/token` | Store a pasted refresh token (JSON body `{"refresh_token": "…"}`), verified with Tesla first |
 | `PATCH /api/accounts/{id}` / `DELETE /api/accounts/{id}` | Rename (`{"name": "…"}`) or remove an added account; its invoices stay |
+| `POST /api/debug/{check}`, `GET /api/debug` | Only with `DEBUG_MODE`: start one of the fixed checks; whether it is still running, and its report |
 | `GET /health` | Health check (used by the HA watchdog and Docker) |
 
 > 👥 **Accounts:** the login and token endpoints take an optional `"account": "<id>"`
@@ -227,7 +229,28 @@ The dashboard is a thin client over a small REST API you can use directly:
 > curl -X POST -H 'X-Requested-With: cli' 'http://localhost:9000/api/sync?month=2026-06'
 > ```
 
-## 🐞 Reporting a problem with an invoice
+## 🐞 Reporting a problem
+
+### Debug mode
+
+Some problems only show up with your car, country or subscription. For these, the app has
+built-in checks whose reports you can post in an issue:
+
+1. Set `DEBUG_MODE=true` in `.env` and run `docker compose up -d`. In Home Assistant, switch
+   on **Debug mode** in the app's configuration (it is among the unused optional options)
+   and restart the app.
+2. Open **Maintenance** in the dashboard, scroll to the bottom and click the check you were
+   asked for.
+3. Click **Copy report** and paste it into the issue.
+4. Switch debug mode off again.
+
+The checks only read. A report describes the *structure* of what Tesla answers: field names,
+types and counts, plus product codes, currencies and countries. It is built to leave out
+names, VINs, addresses, places, dates and amounts; still, look through it before you post it.
+The checks are part of the app ([app/diagnostics.py](app/diagnostics.py)). Nobody needs to
+send you code to run, so do not run any that a comment asks you to.
+
+### A wrong invoice
 
 Next to every charging PDF the app saves what Tesla's API reported about it, as
 `….raw.json`. If a document is labelled or counted wrongly, download that file from the
@@ -295,7 +318,7 @@ The layout is deliberately small: [app/api.py](app/api.py) (Tesla API client + a
 [app/downloader.py](app/downloader.py) (invoice download + PDF cost extraction),
 [app/server.py](app/server.py) (FastAPI backend), [app/access.py](app/access.py) (who may
 connect), [app/alerts.py](app/alerts.py) (failure notifications), [app/entities.py](app/entities.py)
-(Home Assistant sensors), [app/emailer.py](app/emailer.py)
+(Home Assistant sensors), [app/diagnostics.py](app/diagnostics.py) (checks of the debug mode), [app/emailer.py](app/emailer.py)
 (SMTP export), and the dependency-free dashboard in [app/static/](app/static/)
 ([index.html](app/static/index.html) markup, [css/style.css](app/static/css/style.css),
 [js/app.js](app/static/js/app.js) logic, [js/charts.js](app/static/js/charts.js) charts, [js/i18n.js](app/static/js/i18n.js) +

@@ -22,7 +22,7 @@ from pydantic import BaseModel
 from starlette.background import BackgroundTask
 from starlette.middleware.gzip import GZipMiddleware
 
-from app import access, auth, deletions, documents, entities, storage, upgrade
+from app import access, auth, deletions, diagnostics, documents, entities, storage, upgrade
 from app.accounts import DEFAULT_ID, Account, AccountError, AccountRegistry, account_id_for_sub, clean_name
 from app.alerts import FailureAlerts
 from app.api import TeslaAPIClient, TeslaAuthError, TeslaLoginRejected, TokenManager
@@ -631,6 +631,8 @@ def _collect_analytics() -> dict[str, Any]:
         # nothing will be downloaded" banner.
         "charging_invoice_enabled": config.enable_charging_invoice,
         "subscription_invoice_enabled": config.enable_subscription_invoice,
+        # The buttons of the debug mode; none unless it is on
+        "debug_checks": list(diagnostics.CHECKS) if config.debug_mode else [],
     }
 
     return {"summary": summary, "data": data, "sync": _sync_state}
@@ -794,6 +796,54 @@ async def trigger_sync(month: str = "all", skip_email: bool = False) -> dict[str
 async def sync_status() -> dict[str, Any]:
     """Only the sync state: cheap enough to poll while a sync runs."""
     return _sync_state
+
+
+# The debug check that runs or ran last. Its report may take minutes, longer
+# than a proxy in between would wait for one answer, so the UI polls for it.
+_debug_state: dict[str, Any] = {"running": False, "check": None, "report": None}
+
+
+def _require_debug_mode() -> None:
+    if not config.debug_mode:
+        raise HTTPException(status_code=404, detail="Debug mode is off")
+
+
+@app.get("/api/debug")
+async def debug_status() -> dict[str, Any]:
+    _require_debug_mode()
+    return _debug_state
+
+
+@app.post("/api/debug/{check}", status_code=202)
+async def start_debug_check(check: str) -> dict[str, str]:
+    """Run one of the fixed checks in diagnostics.py. There is no parameter
+    besides its name, on purpose."""
+    _require_debug_mode()
+    if check not in diagnostics.CHECKS:
+        raise HTTPException(status_code=404, detail="Unknown check")
+    if _debug_state["running"] or _sync_lock.locked() or _manual_sync_tasks:
+        raise HTTPException(status_code=409, detail="A sync or check is running — retry when it has finished")
+    _debug_state.update(running=True, check=check, report=None)
+    task = asyncio.create_task(_run_debug_check(check))
+    _debug_tasks.add(task)
+    task.add_done_callback(_debug_tasks.discard)
+    return {"status": "started", "check": check}
+
+
+_debug_tasks: set[asyncio.Task] = set()
+
+
+async def _run_debug_check(check: str) -> None:
+    report = None
+    try:
+        # Not at the same time as a sync: both together look like a bot to Tesla
+        async with _sync_lock:
+            clients = [_downloader_for(a).client for a in registry.accounts()]
+            clients = [c for c in clients if c.token_manager.has_token()]
+            logger.info(f"Running the debug check '{check}'")
+            report = await asyncio.to_thread(diagnostics.run, check, config, clients, APP_VERSION, _sync_state)
+    finally:
+        _debug_state.update(running=False, report=report)
 
 
 # Holds the PKCE verifier (and which account the login is for) between

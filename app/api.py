@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -34,9 +35,12 @@ FORCED_RENEWAL_INTERVAL = 600
 MAX_RETRIES = 3
 # (connect, read) timeouts; PDF downloads can be slow on flaky links
 REQUEST_TIMEOUT = (10, 90)
+PROBE_TIMEOUT = (10, 30)
 OPTION_CODE_SUBSCRIPTION = "$CPF1"
 AUTH_HOST = "https://auth.tesla.com"
 AUTH_URL = f"{AUTH_HOST}/oauth2/v3/token"
+PRODUCTS_URL = "https://owner-api.teslamotors.com/api/1/products?orders=1"
+OWNERSHIP_URL = "https://ownership.tesla.com/mobile-app"
 
 CHARGING_HISTORY_GRAPHQL_URL = "https://akamai-apigateway-charging-ownership.tesla.com/graphql"
 # Safety cap for the pagination loop, in case Tesla ever returns hasMoreData=true forever.
@@ -214,6 +218,22 @@ class TeslaLoginRejected(TeslaAuthError):
 
 class TeslaAPIError(Exception):
     pass
+
+
+@dataclass
+class ProbeResult:
+    """What Tesla answered to TeslaAPIClient.probe()."""
+
+    status: int | None = None
+    content_type: str = ""
+    body: Any = None  # parsed JSON, otherwise the raw bytes
+    error: str = ""
+
+    def summary(self) -> str:
+        if self.status is None:
+            return self.error or "no answer"
+        kind = self.content_type if re.fullmatch(r"[a-z0-9.+/-]{1,60}", self.content_type) else "no content type"
+        return f"HTTP {self.status} ({kind})"
 
 
 class TLS13Adapter(HTTPAdapter):
@@ -604,7 +624,7 @@ class TeslaAPIClient:
     def ensure_authenticated(self):
         self.token_manager.refresh_access_token_if_needed()
 
-    def _locale_params(self, vin: str | None) -> dict[str, str]:
+    def locale_params(self, vin: str | None) -> dict[str, str]:
         params = {
             "deviceLanguage": "en",
             # Fixed to US: the Tesla app sends US regardless of the account's
@@ -673,10 +693,35 @@ class TeslaAPIClient:
             return result.content
         return result
 
+    def probe(self, url: str, method="get", json_data=None, params=None, extra_headers=None) -> ProbeResult:
+        """One request for the debug checks, whose result is whatever Tesla
+        answers. Unlike base_req it neither repeats a refused request nor
+        renews the token over it: a check asks for things that may not exist,
+        and must not disturb the login the syncs depend on."""
+        self.ensure_authenticated()
+        headers = {
+            "Authorization": f"Bearer {self.token_manager.current_access_token()}",
+            **(extra_headers or {}),
+        }
+        with requests.Session() as session:
+            session.mount("https://", TLS13Adapter(max_retries=0))
+            try:
+                response = session.request(
+                    method, url, headers=headers, json=json_data, params=params, timeout=PROBE_TIMEOUT,
+                    allow_redirects=False,
+                )
+            except requests.exceptions.RequestException as e:
+                return ProbeResult(error=type(e).__name__)
+        content_type = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+        try:
+            body = response.json()
+        except ValueError:
+            body = response.content
+        return ProbeResult(response.status_code, content_type, body)
+
     def get_vehicles(self) -> dict[str, Any]:
-        url_products = "https://owner-api.teslamotors.com/api/1/products?orders=1"
         vehicles = {}
-        products = self.base_req(url=url_products)
+        products = self.base_req(url=PRODUCTS_URL)
         # Tesla occasionally answers 200 with an HTML/plain-text body (e.g. a
         # bot-mitigation page); fail with a clear error, not AttributeError.
         if not isinstance(products, dict):
@@ -694,6 +739,44 @@ class TeslaAPIClient:
             return False
         return started.astimezone() < limit.astimezone()
 
+    def history_request(self, vin: str | None, page: int) -> dict[str, Any]:
+        """The request for one page of the charging history."""
+        return {
+            "url": CHARGING_HISTORY_GRAPHQL_URL,
+            "method": "post",
+            "json_data": {
+                "query": CHARGING_HISTORY_QUERY,
+                "variables": {
+                    "sortBy": "start_datetime",
+                    "sortOrder": "DESC",
+                    "pageNumber": page,
+                    # Without this GraphQL variable the gateway returns the
+                    # account-wide history (the vin in the URL params is not
+                    # enough), which would duplicate every invoice once per
+                    # vehicle on multi-vehicle accounts.
+                    **({"vin": vin} if vin else {}),
+                },
+                "operationName": "getChargingHistoryV2",
+            },
+            "params": {
+                **self.locale_params(vin),
+                "operationName": "getChargingHistoryV2",
+                "screen": "charging_history_screen",
+            },
+            # The Akamai gateway 403s requests that don't look like the
+            # mobile app; mirror the captured app headers. The user-agent
+            # is load-bearing: without it `requests` sends
+            # "python-requests/x", which the gateway rejects even for
+            # tokens that pass every other endpoint (seen live 2026-07-05).
+            "extra_headers": {
+                "accept": "*/*",
+                "accept-language": "en",
+                "cache-control": "no-cache",
+                "charset": "utf-8",
+                "user-agent": "okhttp/4.12.0",
+            },
+        }
+
     def get_charging_history(self, vin: str | None, since: datetime | None = None) -> list[dict[str, Any]]:
         """Fetch all charging history sessions for a VIN, following pagination.
         ``vin=None`` fetches the account-wide history, which is the only place
@@ -708,52 +791,15 @@ class TeslaAPIClient:
         GraphQL API (observed 2026-07). Intentionally changed; the old endpoint
         was:
             url = "https://ownership.tesla.com/mobile-app/charging/history"
-            params = {**self._locale_params(vin), "operationName": "getChargingHistoryV2"}
+            params = {**self.locale_params(vin), "operationName": "getChargingHistoryV2"}
             response = self.base_req(url, params=params)
         Note: the charging invoice PDF download (get_charging_invoice) and the
         subscription endpoints still use the old ownership.tesla.com REST API.
         """
-        params = {
-            **self._locale_params(vin),
-            "operationName": "getChargingHistoryV2",
-            "screen": "charging_history_screen",
-        }
-
         sessions: list[dict[str, Any]] = []
         page = 1
         while True:
-            payload = {
-                "query": CHARGING_HISTORY_QUERY,
-                "variables": {
-                    "sortBy": "start_datetime",
-                    "sortOrder": "DESC",
-                    "pageNumber": page,
-                    # Without this GraphQL variable the gateway returns the
-                    # account-wide history (the vin in the URL params is not
-                    # enough), which would duplicate every invoice once per
-                    # vehicle on multi-vehicle accounts.
-                    **({"vin": vin} if vin else {}),
-                },
-                "operationName": "getChargingHistoryV2",
-            }
-            response = self.base_req(
-                CHARGING_HISTORY_GRAPHQL_URL,
-                method="post",
-                json_data=payload,
-                params=params,
-                # The Akamai gateway 403s requests that don't look like the
-                # mobile app; mirror the captured app headers. The user-agent
-                # is load-bearing: without it `requests` sends
-                # "python-requests/x", which the gateway rejects even for
-                # tokens that pass every other endpoint (seen live 2026-07-05).
-                extra_headers={
-                    "accept": "*/*",
-                    "accept-language": "en",
-                    "cache-control": "no-cache",
-                    "charset": "utf-8",
-                    "user-agent": "okhttp/4.12.0",
-                },
-            )
+            response = self.base_req(**self.history_request(vin, page))
 
             if not isinstance(response, dict):
                 raise TeslaAPIError(f"Unexpected charging history response type: {type(response).__name__}")
@@ -807,13 +853,13 @@ class TeslaAPIClient:
         return content
 
     def get_charging_invoice(self, invoice_id: str, vin: str | None) -> bytes:
-        url = f"https://ownership.tesla.com/mobile-app/charging/invoice/{invoice_id}"
-        response = self.base_req(url, params=self._locale_params(vin))
+        url = f"{OWNERSHIP_URL}/charging/invoice/{invoice_id}"
+        response = self.base_req(url, params=self.locale_params(vin))
         return self._expect_pdf(response, f"charging invoice {invoice_id}")
 
     def get_subscription_invoices(self, vin: str) -> dict[str, Any]:
-        url = "https://ownership.tesla.com/mobile-app/subscriptions/invoices"
-        params = {**self._locale_params(vin), "optionCode": OPTION_CODE_SUBSCRIPTION}
+        url = f"{OWNERSHIP_URL}/subscriptions/invoices"
+        params = {**self.locale_params(vin), "optionCode": OPTION_CODE_SUBSCRIPTION}
         response = self.base_req(url, params=params)
         # Only the record count — the raw response carries personal data
         # (billing address etc.) that must not end up in logs.
@@ -822,8 +868,8 @@ class TeslaAPIClient:
         return response
 
     def get_subscription_invoice(self, invoice_id: str, vin: str) -> bytes:
-        url = f"https://ownership.tesla.com/mobile-app/documents/invoices/{invoice_id}"
-        response = self.base_req(url, params=self._locale_params(vin))
+        url = f"{OWNERSHIP_URL}/documents/invoices/{invoice_id}"
+        response = self.base_req(url, params=self.locale_params(vin))
         content = self._expect_pdf(response, f"subscription invoice {invoice_id}")
         logger.debug("Subscription invoice PDF response for %s: %s bytes", invoice_id, len(content))
         return content

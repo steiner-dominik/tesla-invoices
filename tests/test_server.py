@@ -995,3 +995,37 @@ def test_preview_of_a_pdf_tells_its_page_width(client):
     (server.config.invoice_path / "broken.pdf").write_bytes(b"%PDF-fake")
     assert client.get("/api/files/a.pdf/preview").json()["page_width"] == 612
     assert client.get("/api/files/broken.pdf/preview").json()["page_width"] is None
+
+
+def test_debug_mode_is_off_by_default(client):
+    assert client.get("/api/analytics").json()["summary"].get("debug_checks") == []
+    assert client.get("/api/debug").status_code == 404
+    assert client.post("/api/debug/subscriptions").status_code == 404
+
+
+def test_debug_check_runs_and_keeps_its_report(client, monkeypatch):
+    monkeypatch.setattr(server.config, "debug_mode", True)
+    monkeypatch.setattr(server.diagnostics, "run", lambda name, *_: f"report of {name}")
+
+    async def no_syncs():
+        await server.asyncio.Event().wait()
+
+    monkeypatch.setattr(server, "_download_loop", no_syncs)
+    assert client.get("/api/analytics").json()["summary"]["debug_checks"] == list(server.diagnostics.CHECKS)
+
+    with client:  # one event loop, so that the background task gets to run
+        assert client.post("/api/debug/subscriptions").status_code == 202
+        for _ in range(100):
+            state = client.get("/api/debug").json()
+            if not state["running"]:
+                break
+    assert state == {"running": False, "check": "subscriptions", "report": "report of subscriptions"}
+
+
+def test_debug_check_is_one_of_the_fixed_ones_and_runs_alone(client, monkeypatch):
+    monkeypatch.setattr(server.config, "debug_mode", True)
+    assert client.post("/api/debug/anything").status_code == 404
+    monkeypatch.setitem(server._debug_state, "running", True)
+    assert client.post("/api/debug/subscriptions").status_code == 409
+    bare = TestClient(server.app)  # a cross-site form POST
+    assert bare.post("/api/debug/subscriptions").status_code == 403
