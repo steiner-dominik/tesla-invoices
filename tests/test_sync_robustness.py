@@ -51,7 +51,7 @@ class FakeTesla:
     def get_charging_history(self, vin, since=None):
         return self._answer(self.history.get(vin, []))
 
-    def get_subscription_invoices(self, vin):
+    def get_subscription_invoices(self, vin, option_code):
         return self._answer(self.subscriptions.get(vin, {"data": []}))
 
     def get_charging_invoice(self, invoice_id, vin):

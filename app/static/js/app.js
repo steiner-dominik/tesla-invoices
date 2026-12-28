@@ -193,6 +193,12 @@ function isInternal(item) {
     return item.document_type === 'internal';
 }
 
+// What a subscription is for. Invoices from before this was stored can only
+// be Premium Connectivity, the one subscription the app fetched then.
+function productName(item) {
+    return item.type === 'subscription' ? t('product_' + (item.product || 'connectivity')) : '';
+}
+
 // Documents of one charging session all carry its cost and energy; the
 // server marks the ones that must not be added to a total again.
 function countedItems(data) {
@@ -311,7 +317,7 @@ function filteredData(anyYear = false) {
         if (filters.type && item.type !== filters.type) return false;
         if (filters.email && emailStatus(item) !== filters.email) return false;
         if (q) {
-            const haystack = [rowLocation(item), item.description, rowVehicle(item), item.type,
+            const haystack = [rowLocation(item), item.description, productName(item), rowVehicle(item), item.type,
                 item.filename, item.date, isInternal(item) ? t('doc_internal') : ''].join(' ').toLowerCase();
             if (!haystack.includes(q)) return false;
         }
@@ -720,7 +726,8 @@ function renderTable(data) {
         tr.appendChild(cell(rowVehicle(item) || t('unknown'), 'vehicle'));
 
         const typeTd = cell('', 'type');
-        typeTd.append(badge(isCharging ? 'charging' : 'subscription', item.type ? t('type_' + item.type) : '-'));
+        const typeText = item.type ? t('type_' + item.type) : '-';
+        typeTd.append(badge(isCharging ? 'charging' : 'subscription', typeText, productName(item)));
         if (isInternal(item)) typeTd.append(' ', badge('internal', t('doc_internal')));
         const mailed = summary.email_configured ? emailStatus(item) : '';
         if (mailed) {
@@ -927,7 +934,8 @@ function renderDetails(item, fees) {
     const currency = item.currency || '';
     const rate = pricePerKwh(item);
     add(t('th_date'), fmtTimestamp(item.date));
-    add(t('th_type'), t('type_' + item.type) + (isInternal(item) ? ' · ' + t('doc_internal') : ''));
+    add(t('th_type'), [t('type_' + item.type), productName(item), isInternal(item) ? t('doc_internal') : '']
+        .filter(Boolean).join(' · '));
     add(t('th_vehicle'), item.vehicle_name);
     add('VIN', item.vin);
     if (accounts().length > 1) add(t('account_title'), accountName(rowAccount(item)));

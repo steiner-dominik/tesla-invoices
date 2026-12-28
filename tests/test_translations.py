@@ -74,6 +74,13 @@ def test_scripts_only_use_known_keys():
     assert not missing, f"a script uses translation keys missing from en.json: {missing}"
 
 
+def test_every_subscription_product_has_a_name():
+    from app.api import SUBSCRIPTION_PRODUCTS
+
+    en = _translations("en")
+    assert [p for p in SUBSCRIPTION_PRODUCTS.values() if f"product_{p}" not in en] == []
+
+
 def test_every_debug_check_has_a_button_text():
     from app.diagnostics import CHECKS
 

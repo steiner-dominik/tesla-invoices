@@ -22,8 +22,16 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from app import documents, storage
-from app.api import OPTION_CODE_SUBSCRIPTION, OWNERSHIP_URL, PRODUCTS_URL, ProbeResult, TeslaAPIClient, dig
+from app import deletions, documents, storage
+from app.api import (
+    CHARGING_HISTORY_MAX_PAGES,
+    OPTION_CODE_SUBSCRIPTION,
+    OWNERSHIP_URL,
+    PRODUCTS_URL,
+    ProbeResult,
+    TeslaAPIClient,
+    dig,
+)
 from app.config import Config
 from app.downloader import METADATA_VERSION, InvoiceDownloader
 
@@ -36,6 +44,7 @@ MAX_CARS = 5
 MAX_CODES = 25
 MAX_SHAPE_LINES = 90
 MAX_LAYOUT_LINES = 60
+MAX_SESSIONS_SHOWN = 15
 MAX_REPORT_LENGTH = 50_000  # a GitHub comment holds 65,536 characters
 
 # What the account has or could buy. The answers name the products' codes.
@@ -50,19 +59,22 @@ _PRODUCT_LISTS = (
 _CANDIDATE_CODES = ("$APF2", "$APPF", "$APPB", "$APBS", "$APF1", "$APFB", "$APB1", "$CPF0")
 
 _CODE_RE = re.compile(r"\$[A-Z0-9]{3,6}")
+# In a field for codes, there may be several, and without the "$"
+_CODES_RE = re.compile(r"(?<![A-Za-z0-9])[A-Z][A-Z0-9]{2,5}(?![A-Za-z0-9])")
 
 # Fields whose value names a kind of thing, never a person, car or place
 _SAFE_FIELDS = {
     name.lower()
     for name in (
-        "optionCode currentOptionCode optionGroup product productType productName subscriptionType billingPeriod "
-        "invoiceType invoiceSubType contentType type status currency currencyCode countryCode programType billingType "
-        "feeType pricingType uom vehicleMakeType sessionSource distanceUnit operator resource_type"
+        "optionCode currentOptionCode combineOptionCode optionGroup product productType productName subscriptionType "
+        "billingPeriod invoiceType invoiceSubType contentType type status currency currencyCode countryCode "
+        "programType billingType feeType pricingType uom vehicleMakeType sessionSource distanceUnit operator "
+        "resource_type"
     ).split()
 }
 # Even there only something that reads like a name of a kind: no long numbers,
 # no address, no "@"
-_SAFE_VALUE_RE = re.compile(r"(?!.*\d{4})\$?[A-Za-z][A-Za-z0-9_$ ()+/&.-]{0,39}")
+_SAFE_VALUE_RE = re.compile(r"(?!.*\d{4})\$?[A-Za-z][A-Za-z0-9_$ ()+/&.,-]{0,39}")
 # What went wrong, as a code ("INVALID_OPTION", "invalid_request"), not as a message
 _ERROR_FIELDS = {"code", "error", "errorcode", "error_code"}
 _ERROR_CODE_RE = re.compile(r"[A-Z_]{4,40}|[a-z]+(?:_[a-z]+){1,6}")
@@ -174,9 +186,10 @@ def option_codes(value: Any) -> list[str]:
             for child in node:
                 walk(child, name)
         elif isinstance(node, str):
-            code = node if node.startswith("$") or "optioncode" not in name else f"${node}"
-            if _CODE_RE.fullmatch(code):
-                found[code] = None
+            if "optioncode" in name:
+                found.update(dict.fromkeys(f"${code}" for code in _CODES_RE.findall(node)))
+            elif _CODE_RE.fullmatch(node):
+                found[node] = None
 
     walk(value)
     return list(found)
@@ -253,42 +266,51 @@ def _check_pdf(report: Report, result: ProbeResult, subscription: bool) -> None:
     if not subscription:
         report.add(f"{line}, document type: {InvoiceDownloader.document_type_from_pdf(pdf)}")
         return
+    # The layout in any case: it shows whether the amount found is the total
     amount, currency = InvoiceDownloader.extract_cost_from_pdf(pdf)
-    report.add(f"{line}, amount {f'found ({currency})' if amount else 'NOT found'}")
-    if not amount:
-        report.block(layout(pdf))
+    report.add(f"{line}, amount {f'found ({currency})' if amount else 'NOT found'}, masked text:")
+    report.block(layout(pdf))
 
 
 def check_subscriptions(report: Report) -> None:
     """Which products Tesla has invoices for, and whether the app can read them."""
     for _, client, vin in report.cars():
         params = client.locale_params(vin)
-        codes: dict[str, None] = {OPTION_CODE_SUBSCRIPTION: None}
+        named: dict[str, None] = {}
         for path in _PRODUCT_LISTS:
             result = report.ask(client, f"{OWNERSHIP_URL}/{path}", params=params)
             report.answer(path, result)
-            codes.update(dict.fromkeys(option_codes(result.body)))
-        report.add(f"- product codes named there: {', '.join(list(codes)[1:]) or 'none'}")
-        codes.update(dict.fromkeys(_CANDIDATE_CODES))
+            named.update(dict.fromkeys(option_codes(result.body)))
+        report.add(f"- product codes named there: {', '.join(named) or 'none'}")
+        codes = list(dict.fromkeys([OPTION_CODE_SUBSCRIPTION, *named, *_CANDIDATE_CODES]))
 
         report.add()
         report.add("Invoices by product code:")
         seen: set[str] = set()
-        for code in [*list(codes)[:MAX_CODES], ""]:
+        lists: dict[frozenset, str] = {}
+        for code in [*codes[:MAX_CODES], ""]:
             query = {**params, "optionCode": code} if code else params
             result = report.ask(client, f"{OWNERSHIP_URL}/subscriptions/invoices", params=query)
             invoices = _records(result.body)
+            ids = frozenset(str(i.get("InvoiceId")) for i in invoices)
             new = [i for i in invoices if str(i.get("InvoiceId")) not in seen]
-            seen.update(str(i.get("InvoiceId")) for i in invoices)
-            counts = f", {len(invoices)} invoice(s), {len(new)} not listed above" if result.status == 200 else ""
-            report.answer(code or "without a code", result, counts)
+            seen |= ids
+            what = code or "without a code"
+            counts = f", {len(invoices)} invoice(s)" if result.status == 200 else ""
+            if ids in lists:
+                counts += f", the same as {lists[ids]}"
+            elif ids:
+                lists[ids] = what
+                counts += f", {len(new)} not listed above"
+            report.answer(what, result, counts)
             if new and code != OPTION_CODE_SUBSCRIPTION:
                 newest = max(new, key=lambda i: str(i.get("InvoiceDate") or ""))
                 url = f"{OWNERSHIP_URL}/documents/invoices/{quote(str(newest.get('InvoiceId')), safe='')}"
                 _check_pdf(report, report.ask(client, url, params=params), subscription=True)
 
 
-def _check_history(report: Report, client: TeslaAPIClient, vin: str | None, what: str) -> None:
+def _check_history(report: Report, client: TeslaAPIClient, vin: str | None, what: str) -> ProbeResult:
+    """The newest page of the history, and its newest invoice."""
     result = report.ask(client, **client.history_request(vin, page=1))
     history = dig(result.body, "data", "me", "charging", "historyV2")
     sessions = _records(history)
@@ -300,16 +322,81 @@ def _check_history(report: Report, client: TeslaAPIClient, vin: str | None, what
     if invoice:
         url = f"{OWNERSHIP_URL}/charging/invoice/{quote(str(invoice['contentId']), safe='')}"
         _check_pdf(report, report.ask(client, url, params=client.locale_params(vin)), subscription=False)
+    return result
+
+
+def _whole_history(report: Report, client: TeslaAPIClient, result: ProbeResult) -> list[dict]:
+    """Every session of the account, starting with the page that is there."""
+    sessions: list[dict] = []
+    page = 1
+    while True:
+        history = dig(result.body, "data", "me", "charging", "historyV2")
+        found = _records(history)
+        sessions.extend(found)
+        if result.status != 200 or not isinstance(history, dict):
+            report.add(f"- stopped at page {page}: {result.summary()}; the numbers below are incomplete")
+            return sessions
+        if not found or not history.get("hasMoreData") or page >= CHARGING_HISTORY_MAX_PAGES:
+            return sessions
+        page += 1
+        result = report.ask(client, **client.history_request(None, page))
+
+
+def _describe_sessions(report: Report, title: str, sessions: list[dict]) -> None:
+    """Sessions that need an explanation, by what kind they are."""
+    report.add(f"- {title}: {len(sessions)}")
+
+    def kinds(name: str, values: list) -> str:
+        return _safe_values(name, values).removeprefix(" = ") or "none"
+
+    lines = Counter()
+    for session in sessions:
+        fees, invoices = _records(session.get("fees")), _records(session.get("invoices"))
+        lines[", ".join((
+            f"country {kinds('countryCode', [session.get('countryCode')])}",
+            f"network {kinds('operator', [session.get('operator')])}",
+            f"source {kinds('sessionSource', [session.get('sessionSource')])}",
+            f"with a car: {'yes' if session.get('vin') else 'no'}",
+            f"fees {kinds('feeType', [f.get('feeType') for f in fees])}",
+            f"pricing {kinds('pricingType', [f.get('pricingType') for f in fees])}",
+            f"status {kinds('status', [f.get('status') for f in fees])}",
+            f"free: {'no' if any(f.get('totalDue') for f in fees) else 'yes'}",
+            f"invoices {kinds('invoiceType', [i.get('invoiceType') for i in invoices])}",
+        ))] += 1
+    report.block([f"{number}x {line}" for line, number in lines.most_common(MAX_SESSIONS_SHOWN)])
+
+
+def _compare_with_stored(report: Report, sessions: list[dict]) -> None:
+    folder = report.config.invoice_path
+    stored = [m for m in map(storage.read_json, storage.sidecars(folder)) if m.get("type") == "charging"]
+    stored_ids = {str(m["charge_session_id"]) for m in stored if m.get("charge_session_id")}
+    deleted_ids = {str(m.get("charge_session_id") or "") for m in deletions.metadata(folder)} - {""}
+    by_id = {str(s.get("chargeSessionId") or ""): s for s in sessions}
+    with_invoice = {i: s for i, s in by_id.items() if s.get("invoices")}
+    missing = with_invoice.keys() - stored_ids
+
+    report.add(f"- sessions: {len(sessions)}, different ones: {len(by_id)}, with an invoice: {len(with_invoice)}")
+    documents_listed = sum(len(_records(s.get("invoices"))) for s in sessions)
+    report.add(f"- documents listed: {documents_listed}, stored: {len(stored)}")
+    report.add(f"- stored without a session id: {sum(not m.get('charge_session_id') for m in stored)}")
+    report.add(f"- stored, but no longer listed: {len(stored_ids - by_id.keys())}")
+    report.add(f"- not stored because you deleted them: {len(missing & deleted_ids)}")
+    _describe_sessions(report, "without an invoice", [s for i, s in by_id.items() if i not in with_invoice])
+    _describe_sessions(report, "with an invoice that is not stored", [by_id[i] for i in missing - deleted_ids])
 
 
 def check_charging(report: Report) -> None:
-    """What the charging history looks like, and whether its invoices load."""
+    """What the charging history looks like, whether its invoices load, and
+    whether the app has all of them."""
     for _, client, vin in report.cars():
         _check_history(report, client, vin, "charging history")
     for number, client in enumerate(report.clients, 1):
         report.add()
         report.add(f"## Account {number}, all cars and other networks")
-        _check_history(report, client, None, "account-wide history")
+        newest = _check_history(report, client, None, "account-wide history")
+        report.add()
+        report.add("Whole history, compared with the stored invoices:")
+        _compare_with_stored(report, _whole_history(report, client, newest))
 
 
 def check_connection(report: Report) -> None:

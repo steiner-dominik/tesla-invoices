@@ -1,4 +1,16 @@
 <!-- https://developers.home-assistant.io/docs/apps/presentation#keeping-a-changelog -->
+## 2026.12.6
+
+- Preparation for more subscriptions such as FSD (TAD): the details of a
+  subscription invoice now say what it is for, e.g. Premium Connectivity.
+- Should Tesla ever list the same subscription invoice twice or change its ids,
+  it is recognized and neither stored, counted nor emailed again.
+- Debug mode: "Scan subscription invoices" names every product code Tesla
+  mentions, says when two codes return the same invoices, and shows the masked
+  text of an invoice the app does not know yet.
+- Debug mode: "Check charging invoices" goes through the whole history and says
+  which kinds of sessions have no invoice, or one that is not stored.
+
 ## 2026.12.5
 
 New: a debug mode for problems that only show up with your car, country or
