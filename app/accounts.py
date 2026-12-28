@@ -63,10 +63,17 @@ def clean_name(name: str | None) -> str:
     return " ".join((name or "").split())[:NAME_MAX_LENGTH]
 
 
+def _is_address(text: str) -> bool:
+    """Close enough to catch a typo; no display names, and no line breaks,
+    which could add headers to the email."""
+    user, _, domain = text.partition("@")
+    return bool(user and domain) and "@" not in domain and not re.search(r'[\s<>"]', text)
+
+
 def clean_recipients(value: str | None) -> str:
     """One or several addresses, separated by commas."""
     addresses = [a.strip() for a in re.split(r"[,;]", value or "") if a.strip()]
-    if not all(re.fullmatch(r"[^\s@<>\"]+@[^\s@<>\"]+", a) for a in addresses):
+    if not all(map(_is_address, addresses)):
         raise AccountError("Not a valid email address")
     return ", ".join(addresses)
 
