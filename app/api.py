@@ -37,6 +37,13 @@ MAX_RETRIES = 3
 REQUEST_TIMEOUT = (10, 90)
 PROBE_TIMEOUT = (10, 30)
 OPTION_CODE_SUBSCRIPTION = "$CPF1"
+# The subscriptions to fetch invoices of: Tesla's code -> the "product" stored
+# with the invoice. The order matters. Tesla answers a code it does not know
+# with the invoices of $CPF1 (seen 2026-12), so $CPF1 comes first and an
+# invoice belongs to the first code that lists it.
+# To add one: a line here, its "product_…" text in static/i18n, and a new
+# METADATA_VERSION, which makes every installation fetch the older invoices.
+SUBSCRIPTION_PRODUCTS = {OPTION_CODE_SUBSCRIPTION: "connectivity"}
 AUTH_HOST = "https://auth.tesla.com"
 AUTH_URL = f"{AUTH_HOST}/oauth2/v3/token"
 PRODUCTS_URL = "https://owner-api.teslamotors.com/api/1/products?orders=1"
@@ -857,9 +864,9 @@ class TeslaAPIClient:
         response = self.base_req(url, params=self.locale_params(vin))
         return self._expect_pdf(response, f"charging invoice {invoice_id}")
 
-    def get_subscription_invoices(self, vin: str) -> dict[str, Any]:
+    def get_subscription_invoices(self, vin: str, option_code: str = OPTION_CODE_SUBSCRIPTION) -> dict[str, Any]:
         url = f"{OWNERSHIP_URL}/subscriptions/invoices"
-        params = {**self.locale_params(vin), "optionCode": OPTION_CODE_SUBSCRIPTION}
+        params = {**self.locale_params(vin), "optionCode": option_code}
         response = self.base_req(url, params=params)
         # Only the record count — the raw response carries personal data
         # (billing address etc.) that must not end up in logs.

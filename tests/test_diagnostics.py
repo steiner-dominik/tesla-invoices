@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from app import diagnostics
+from app import deletions, diagnostics
 from app.api import ProbeResult, TeslaAPIClient, TokenManager
 
 from .helpers import make_config, make_jwt, make_pdf
@@ -59,12 +59,13 @@ class FakeTesla:
         params = params or {}
         self.asked.append((url, params.get("optionCode")))
         if url.endswith("/subscriptions/purchased/v2"):
-            return json_answer({VIN: [{"optionCode": "$FSDX", "productName": "Full Self-Driving", "price": 99.0}]})
+            bought = {"productName": "Full Self-Driving", "price": 99.0, "title": "Ana"}
+            return json_answer({VIN: [{"optionCode": "$CPF1", "combineOptionCode": "$CPF1,$FSDX", **bought}]})
         if url.endswith("/subscriptions/invoices"):
-            by_code = {"$CPF1": [CONNECTIVITY], "$FSDX": FSD, None: [CONNECTIVITY]}
-            if params.get("optionCode") in by_code:
-                return json_answer({"data": by_code[params.get("optionCode")]})
-            return json_answer({"code": "INVALID_OPTION", "message": f"no such option for {VIN}"}, 400)
+            # As seen in December 2026: most codes are answered like $CPF1
+            if not params.get("optionCode"):
+                return json_answer({"code": "INVALID_OPTION", "message": f"no such option for {VIN}"}, 400)
+            return json_answer({"data": {"$FSDX": FSD, "$APF2": []}.get(params["optionCode"], [CONNECTIVITY])})
         if "/documents/invoices/" in url or "/charging/invoice/" in url:
             return ProbeResult(200, "application/pdf", self.pdf)
         if "graphql" in url:
@@ -105,20 +106,22 @@ def test_scan_finds_products_the_app_does_not_know(tmp_path):
     report = run("subscriptions", tmp_path, tesla)
 
     # The code comes from Tesla's own list of purchased products
-    assert "product codes named there: $FSDX" in report
+    assert "product codes named there: $CPF1, $FSDX\n" in report
+    assert "combineOptionCode: text = $CPF1,$FSDX" in report
     assert "productName: text = Full Self-Driving" in report
     assert "- $CPF1: HTTP 200 (application/json), 1 invoice(s), 1 not listed above" in report
     assert "- $FSDX: HTTP 200 (application/json), 2 invoice(s), 2 not listed above" in report
-    assert "- without a code: HTTP 200 (application/json), 1 invoice(s), 0 not listed above" in report
+    assert "- $APPF: HTTP 200 (application/json), 1 invoice(s), the same as $CPF1" in report
+    assert "- $APF2: HTTP 200 (application/json), 0 invoice(s)\n" in report
     assert "code: text = INVALID_OPTION" in report
     # Its newest invoice is one the app can read
     assert any(url.endswith("/documents/invoices/INV-FSD-2") for url, _ in tesla.asked)
-    assert "amount found (EUR)" in report
+    assert "amount found (EUR), masked text:\n    xxx xxxxxxx, xxxxxxxxxxxx 9\n    Gesamtbetrag (EUR) 99.99" in report
 
 
 def test_unreadable_amount_shows_the_masked_layout(tmp_path):
     report = run("subscriptions", tmp_path, FakeTesla(make_pdf("Ana Example", "Full Self-Driving 99")))
-    assert "amount NOT found\n    xxx xxxxxxx\n    Full Self-Driving 99" in report
+    assert "amount NOT found, masked text:\n    xxx xxxxxxx\n    Full Self-Driving 99" in report
     lines = diagnostics.layout(make_pdf("Ana Example", "Full Self-Driving 99,00", "Rechnung 4711"))
     assert lines == ["xxx xxxxxxx", "Full Self-Driving 99,99", "Rechnung 9999"]
 
@@ -133,6 +136,49 @@ def test_charging_check(tmp_path):
     assert "1 of 1 session(s), 0 without an invoice" in report
     assert "countryCode: text = AT" in report and "invoiceType: text = IMMED" in report
     assert "document type: invoice" in report
+
+
+def test_charging_check_explains_what_is_missing(tmp_path):
+    def session(number, **values):
+        return {**SESSION, "chargeSessionId": f"S{number}", **values}
+
+    free = [{"feeType": "CHARGING", "pricingType": "NO_CHARGE", "totalDue": 0}]
+    pages = [
+        [session(1), session(2)],
+        [session(3, countryCode="DE"), session(4)],
+        [session(5, invoices=[], fees=free), session(6, invoices=None, fees=free), session(4)],
+    ]
+    tesla = FakeTesla()
+    asked = []
+
+    def probe(url, json_data=None, **_):
+        if "graphql" not in url:
+            return ProbeResult(200, "application/pdf", tesla.pdf)
+        page, vin = json_data["variables"]["pageNumber"], json_data["variables"].get("vin")
+        asked.append((page, bool(vin)))
+        history = {"data": pages[page - 1], "totalResults": 7, "hasMoreData": page < 3}
+        return json_answer({"data": {"me": {"charging": {"historyV2": history}}}})
+
+    tesla.probe = probe
+    folder = make_config(tmp_path).invoice_path
+    folder.mkdir()
+    for name, session_id in (("a", "S1"), ("b", "S2"), ("gone", "S9"), ("old", "")):
+        (folder / f"{name}.json").write_text(json.dumps({"type": "charging", "charge_session_id": session_id}))
+    deletions.remember(folder, "deleted.pdf", {"type": "charging", "charge_session_id": "S4"}, blocked=True)
+
+    report = run("charging", tmp_path, tesla)
+    assert asked == [(1, True), (1, False), (2, False), (3, False)]
+    assert "- sessions: 7, different ones: 6, with an invoice: 4" in report
+    assert "- stored without a session id: 1\n- stored, but no longer listed: 1" in report
+    assert "- not stored because you deleted them: 1" in report
+    assert "- without an invoice: 2\n    2x country AT" in report and "pricing NO_CHARGE" in report
+    assert "- with an invoice that is not stored: 1\n    1x country DE" in report
+    assert "incomplete" not in report and [p for p in PRIVATE if p in report] == []
+
+    pages[1:] = []
+    tesla.probe = lambda url, **k: probe(url, **k) if k.get("json_data", {}).get("variables", {}).get(
+        "pageNumber") != 2 else ProbeResult(error="ReadTimeout")
+    assert "stopped at page 2: ReadTimeout; the numbers below are incomplete" in run("charging", tmp_path, tesla)
 
 
 def test_connection_check(tmp_path):
@@ -171,8 +217,11 @@ def test_shape_merges_lists_and_marks_optional_fields():
 
 
 def test_option_codes_are_found_with_and_without_dollar():
-    answer = {"eligible": [{"optionCode": "APF2"}, {"addOns": ["$TADB"]}], "price": "$99", "name": "ABCD"}
-    assert diagnostics.option_codes(answer) == ["$APF2", "$TADB"]
+    answer = {
+        "eligible": [{"optionCode": "APF2"}, {"addOns": ["$TADB"]}, {"combineOptionCode": "$CPF1_$APPB"}],
+        "price": "$99", "name": "ABCD",
+    }
+    assert diagnostics.option_codes(answer) == ["$APF2", "$TADB", "$CPF1", "$APPB"]
 
 
 class TestProbe:

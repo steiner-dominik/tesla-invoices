@@ -4,8 +4,9 @@ from datetime import datetime
 
 import pytest
 
+from app import api
 from app.downloader import InvoiceDownloader
-from tests.helpers import make_config
+from tests.helpers import make_config, make_pdf
 
 
 class TestParseCurrencyAmount:
@@ -366,11 +367,11 @@ def _subscription_client(invoices):
         def get_charging_history(self, vin):
             return []
 
-        def get_subscription_invoices(self, vin):
+        def get_subscription_invoices(self, vin, option_code):
             return {"data": invoices}
 
         def get_subscription_invoice(self, invoice_id, vin):
-            return b"%PDF-1.4"
+            return b"%PDF-1.4 " + invoice_id.encode()
 
     return DummyClient()
 
@@ -472,7 +473,7 @@ class TestChargingInvoiceSwitch:
             def get_charging_history(self, vin):
                 raise AssertionError("charging history must not be fetched when disabled")
 
-            def get_subscription_invoices(self, vin):
+            def get_subscription_invoices(self, vin, option_code):
                 return {"data": []}
 
         InvoiceDownloader(config, DummyClient()).download_invoices()
@@ -493,7 +494,7 @@ class TestChargingInvoiceSwitch:
             def get_charging_history(self, vin):
                 raise AssertionError("charging history must not be fetched when disabled")
 
-            def get_subscription_invoices(self, vin):
+            def get_subscription_invoices(self, vin, option_code):
                 raise AssertionError("subscription invoices must not be fetched when disabled")
 
         InvoiceDownloader(config, DummyClient()).download_invoices()
@@ -760,3 +761,94 @@ def test_adopt_legacy_fixes_the_case_on_case_insensitive_filesystems(tmp_path):
 
     assert os.listdir(tmp_path) == ["invoice.pdf"]
     assert new.read_bytes() == b"%PDF-1.4"
+
+
+class FakeSubscriptions:
+    """Answers like Tesla did in December 2026: a code it does not know gets
+    the invoices of $CPF1."""
+
+    def __init__(self, **by_code):
+        self.by_code = {f"${code}": invoices for code, invoices in by_code.items()}
+        self.numbers = {}  # invoice id -> number printed on the PDF
+        self.asked, self.downloaded = [], []
+
+    def get_vehicles(self):
+        return {"VIN123": {"display_name": "My Tesla"}}
+
+    def get_charging_history(self, vin):
+        return []
+
+    def get_subscription_invoices(self, vin, option_code):
+        self.asked.append(option_code)
+        answer = self.by_code.get(option_code, self.by_code["$CPF1"])
+        if isinstance(answer, Exception):
+            raise answer
+        return {"data": [{"InvoiceId": i, "InvoiceDate": day, "InvoiceFileName": f"{i}.pdf"} for i, day in answer]}
+
+    def get_subscription_invoice(self, invoice_id, vin):
+        self.downloaded.append(invoice_id)
+        # A new file every time, as if Tesla created it for the download
+        pdf = make_pdf(f"Rechnung {self.numbers.get(invoice_id, invoice_id)}", "Gesamtbetrag (EUR) 9.99")
+        return pdf + b"\n%" + str(len(self.downloaded)).encode()
+
+
+class TestSubscriptionProducts:
+    MAY, JUNE = "2026-05-01T00:00:00", "2026-06-01T00:00:00"
+
+    @pytest.fixture
+    def products(self, monkeypatch):
+        monkeypatch.setattr(api, "SUBSCRIPTION_PRODUCTS", {"$CPF1": "connectivity", "$FSD1": "fsd"})
+
+    @staticmethod
+    def sync(tmp_path, tesla):
+        config = make_config(tmp_path)
+        report = InvoiceDownloader(config, tesla).download_invoices()
+        metas = (json.loads(p.read_text()) for p in sorted(config.invoice_path.glob("tesla_*.json")))
+        return report, {m["invoice_id"]: m["product"] for m in metas}
+
+    def test_each_product_gets_its_label(self, tmp_path, products):
+        tesla = FakeSubscriptions(CPF1=[("C1", self.MAY)], FSD1=[("F1", self.MAY)])
+        assert self.sync(tmp_path, tesla)[1] == {"C1": "connectivity", "F1": "fsd"}
+
+    def test_wrong_code_neither_duplicates_nor_relabels(self, tmp_path, products):
+        tesla = FakeSubscriptions(CPF1=[("C1", self.MAY), ("C2", self.JUNE)])
+        for _ in range(2):
+            assert self.sync(tmp_path, tesla)[1] == {"C1": "connectivity", "C2": "connectivity"}
+        assert tesla.asked == ["$CPF1", "$FSD1"] * 2 and tesla.downloaded == ["C1", "C2"]
+
+    def test_without_the_first_answer_the_others_are_not_trusted(self, tmp_path, products):
+        # $FSD1 may be answering with Premium Connectivity; there is no telling
+        tesla = FakeSubscriptions(CPF1=api.TeslaAPIError("HTTP 500"), FSD1=[("C1", self.MAY)])
+        report, stored = self.sync(tmp_path, tesla)
+        assert stored == {} and len(report.errors) == 1 and tesla.asked == ["$CPF1"]
+
+    def test_new_ids_for_stored_invoices_are_recognized(self, tmp_path):
+        tesla = FakeSubscriptions(CPF1=[("C1", self.MAY), ("C2", self.MAY)])
+        self.sync(tmp_path, tesla)
+        tesla.by_code["$CPF1"] = [("new-1", self.MAY), ("new-2", self.MAY), ("C3", self.MAY)]
+        tesla.numbers = {"new-1": "C1", "new-2": "C2"}
+        for _ in range(3):
+            assert set(self.sync(tmp_path, tesla)[1]) == {"C1", "C2", "C3"}
+        assert len(list((tmp_path / "invoices").glob("*.pdf"))) == 3
+        # Each new id is looked at once, not on every sync
+        assert tesla.downloaded == ["C1", "C2", "new-1", "new-2", "C3"]
+
+    def test_wrong_code_with_other_ids_does_not_relabel_either(self, tmp_path, products):
+        tesla = FakeSubscriptions(CPF1=[("C1", self.MAY)], FSD1=[("X1", self.MAY)])
+        tesla.numbers = {"X1": "C1"}
+        for _ in range(3):
+            assert self.sync(tmp_path, tesla)[1] == {"C1": "connectivity"}
+
+    def test_pdfs_with_hardly_any_text_are_not_called_the_same(self, tmp_path):
+        tesla = FakeSubscriptions(CPF1=[("C1", self.MAY), ("C2", self.MAY)])
+        tesla.get_subscription_invoice = lambda i, _: make_pdf("Page 1 of 1") + b"\n%" + i.encode()
+        assert set(self.sync(tmp_path, tesla)[1]) == {"C1", "C2"}
+
+    def test_a_credit_note_is_never_the_same_as_its_invoice(self, tmp_path):
+        tesla = FakeSubscriptions(CPF1=[])
+        tesla.numbers = {"C1": "7", "N1": "7"}
+        tesla.get_subscription_invoices = lambda *_: {"data": [
+            {"InvoiceId": "C1", "InvoiceDate": self.MAY, "InvoiceFileName": "a.pdf"},
+            {"InvoiceId": "N1", "InvoiceDate": self.MAY, "InvoiceFileName": "b.pdf", "IsCreditNote": True},
+        ]}
+        assert set(self.sync(tmp_path, tesla)[1]) == {"C1", "N1"}

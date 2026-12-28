@@ -210,10 +210,19 @@ class InvoiceDownloader:
             return self._save_account_wide(sessions, month_set, skip)
 
         def subscriptions(vin: str, name: str) -> int:
-            answer = self.client.get_subscription_invoices(vin)
-            if not isinstance(answer, dict):
-                raise api.TeslaAPIError(f"unexpected answer of type {type(answer).__name__}")
-            return self._save_subscription_invoices(answer.get("data") or [], month_set, vin, name)
+            failures = 0
+            seen: set[str] = set()
+            # If one code fails, those after it are not asked: without its
+            # invoices there is no telling which of theirs are really theirs.
+            for code, product in api.SUBSCRIPTION_PRODUCTS.items():
+                answer = self.client.get_subscription_invoices(vin, code)
+                if not isinstance(answer, dict):
+                    raise api.TeslaAPIError(f"unexpected answer of type {type(answer).__name__}")
+                invoices = answer.get("data") or []
+                new = [i for i in invoices if str(i.get("InvoiceId") or "") not in seen]
+                seen.update(str(i["InvoiceId"]) for i in invoices if i.get("InvoiceId"))
+                failures += self._save_subscription_invoices(new, month_set, vin, name, product)
+            return failures
 
         checked_vins = set()
         for vin, vehicle in vehicles.items():
@@ -694,7 +703,8 @@ class InvoiceDownloader:
         Legacy names carry no invoice id, so the first invoice of a day keeps
         the plain name. A *different* invoice on the same date (same VIN) gets
         the invoice id appended instead of being silently skipped and having
-        its metadata overwrite the first one's.
+        its metadata overwrite the first one's. One that turned out to be a
+        stored invoice under another id (_same_invoice) stays with that.
         """
         pdf_path = self.config.invoice_path / f"{stem}.pdf"
         json_path = pdf_path.with_suffix(".json")
@@ -704,11 +714,43 @@ class InvoiceDownloader:
         claimed = existing or deletions.entry(self.config.invoice_path, pdf_path.name)
         claimed_id = str(claimed.get("invoice_id") or "")
         if invoice_id and claimed_id and claimed_id != invoice_id:
+            for path in self._same_day(stem):
+                meta = self._read_json(path.with_suffix(".json"))
+                if invoice_id in (meta.get("other_invoice_ids") or []):
+                    return path, path.with_suffix(".json"), meta
             safe_id = re.sub(r"[^A-Za-z0-9_-]", "", invoice_id)[:24]
             pdf_path = self.config.invoice_path / f"{stem}_{safe_id}.pdf"
             json_path = pdf_path.with_suffix(".json")
             existing = self._read_json(json_path)
         return pdf_path, json_path, existing
+
+    def _same_day(self, stem: str) -> list[Path]:
+        """The stored PDFs of this car and day, of the same kind (a credit
+        note is no invoice)."""
+        paths = sorted(self.config.invoice_path.glob(f"{stem}*.pdf"))
+        return [p for p in paths if p.stem == stem or not p.stem.removeprefix(stem).startswith("_creditnote")]
+
+    def _same_invoice(self, stem: str, content: bytes) -> Path | None:
+        """The stored PDF that is the same document as ``content``. Should
+        Tesla ever give its invoices new ids, all of them would otherwise be
+        stored, counted and emailed a second time."""
+        text = self._comparable_text(content)
+        for path in self._same_day(stem):
+            stored = path.read_bytes()
+            if stored == content or (text and self._comparable_text(stored) == text):
+                return path
+        return None
+
+    @staticmethod
+    def _comparable_text(content: bytes) -> str:
+        # Not the bytes alone: Tesla may create the file anew for every download
+        try:
+            text = " ".join(InvoiceDownloader._pdf_text(content).split())
+        except Exception:
+            return ""
+        # Two different invoices differ in their number. A PDF that is mostly an
+        # image ("Page 1 of 1") says too little to call it the same as another.
+        return text if len(text) >= 30 and re.search(r"\d", text) else ""
 
     def _save_subscription_invoices(
         self,
@@ -716,6 +758,7 @@ class InvoiceDownloader:
         months: set[tuple[int, int]] | None,
         vin: str,
         vehicle_name: str,
+        product: str,
     ) -> int:
         """Returns the number of invoices that failed; one bad invoice must
         not abort the sync for everything else."""
@@ -723,7 +766,7 @@ class InvoiceDownloader:
         self._progress(total=len(subscription_invoices))
         for invoice in subscription_invoices:
             try:
-                self._save_one_subscription_invoice(invoice, months, vin, vehicle_name)
+                self._save_one_subscription_invoice(invoice, months, vin, vehicle_name, product)
             except Exception as e:
                 logger.error(f"Failed to save subscription invoice {invoice.get('InvoiceId')}: {e}")
                 failures += 1
@@ -736,6 +779,7 @@ class InvoiceDownloader:
         months: set[tuple[int, int]] | None,
         vin: str,
         vehicle_name: str,
+        product: str,
     ) -> None:
         invoice_dt = self._as_local(datetime.fromisoformat(invoice["InvoiceDate"]))
         if not self._is_desired_date(invoice_dt, months):
@@ -753,6 +797,12 @@ class InvoiceDownloader:
         if self._owned_elsewhere(existing_meta):
             return
 
+        stored_id = existing_meta.get("invoice_id") or invoice_id
+        if stored_id != invoice_id:
+            # Listed under a second id, so the caller could not tell that
+            # another code has it already: the label stays.
+            product = existing_meta.get("product") or api.SUBSCRIPTION_PRODUCTS[api.OPTION_CODE_SUBSCRIPTION]
+
         # Reuse the stored cost only if it was extracted by the current
         # logic; otherwise re-parse the PDF (stale/garbage values). A stored
         # 0.0 at the current version means "parsed, nothing found" — don't
@@ -767,6 +817,12 @@ class InvoiceDownloader:
         if not local_pdf_path.exists():
             logger.info(f"Downloading new subscription invoice {invoice['InvoiceFileName']}")
             content = self.client.get_subscription_invoice(invoice["InvoiceId"], vin)
+            if invoice_id and (same := self._same_invoice(stem, content)):
+                meta = self._read_json(same.with_suffix(".json"))
+                others = [*(meta.get("other_invoice_ids") or []), invoice_id]
+                self._write_metadata(same.with_suffix(".json"), {"other_invoice_ids": others})
+                logger.info("Tesla lists a stored subscription invoice under a second id; not storing it again")
+                return
             storage.write_bytes_atomic(local_pdf_path, content)
             logger.debug(f"Saved '{redact_vin(local_pdf_path)}'")
 
@@ -803,11 +859,12 @@ class InvoiceDownloader:
             "filename": local_pdf_path.name,
             "total_cost": total_cost,
             "currency": currency,
+            "product": product,
             # The subscriptions/invoices response carries no description
             # field, only SubscriptionId/InvoiceType/IsCreditNote.
             "description": "Subscription credit note" if is_credit_note else "Subscription",
             "subscription_id": invoice.get("SubscriptionId", ""),
-            "invoice_id": invoice_id,
+            "invoice_id": stored_id,
             "is_credit_note": is_credit_note,
         }
         self._write_metadata(local_json_path, metadata)
