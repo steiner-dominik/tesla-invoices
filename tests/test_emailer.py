@@ -436,3 +436,69 @@ def test_a_selection_goes_out_combined(tmp_path, monkeypatch):
     assert len(exporter._skipped_invoices()) == 3  # only a copy, the backlog is for someone else
     exporter.send_selection(pdfs[:2], "b@example.com")
     assert exporter._skipped_invoices() == [pdfs[2]]
+
+
+def test_emails_name_the_subscription(tmp_path, monkeypatch):
+    config = _email_config(tmp_path)
+    pdf = config.invoice_path / "fsd.pdf"
+    pdf.write_bytes(b"%PDF")
+    meta = {"date": "2026-12-01", "type": "subscription", "product": "fsd", "total_cost": 99, "currency": "EUR"}
+    pdf.with_suffix(".json").write_text(json.dumps(meta))
+    sent = []
+    _install_dummy_smtp(monkeypatch, sent)
+    exporter = EmailExporter(config)
+    exporter.send_single(pdf)
+    exporter.send_selection([pdf], "a@example.org")
+
+    assert sent[0]["Subject"] == "Tesla invoice - 2026-12-01 - Subscription - FSD / TAD - 99.00 EUR"
+    single, combined = (m.get_body(preferencelist=("plain",)).get_content() for m in sent)
+    assert "Product:   FSD / TAD" in single
+    assert "FSD / TAD  (fsd.pdf)" in combined
+
+
+def _two_accounts(tmp_path, state):
+    """One invoice each of the main account and of Ana, who has her own recipient."""
+    config = _email_config(tmp_path)
+    for name, account in (("main", None), ("ana", "a1")):
+        (config.invoice_path / f"{name}.pdf").write_bytes(b"%PDF")
+        meta = {"type": "charging", **state, **({"account": account} if account else {})}
+        (config.invoice_path / f"{name}.json").write_text(json.dumps(meta))
+    _mark_export_enabled(config)
+    return config, EmailExporter(config, {"a1": "ana@example.org"}.get)
+
+
+def _sent_flags(config):
+    return {n: "email_sent" in json.loads((config.invoice_path / f"{n}.json").read_text()) for n in ("main", "ana")}
+
+
+def test_new_invoices_go_to_the_recipient_of_their_account(tmp_path, monkeypatch):
+    config, exporter = _two_accounts(tmp_path, {})
+    sent = []
+    _install_dummy_smtp(monkeypatch, sent)
+    assert exporter.send_pending() == 0
+    assert {next(m.iter_attachments()).get_filename(): m["To"] for m in sent} == {
+        "main.pdf": "b@example.com", "ana.pdf": "ana@example.org",
+    }
+    assert _sent_flags(config) == {"main": True, "ana": True}
+
+
+def test_the_backlog_is_never_mixed(tmp_path, monkeypatch):
+    config, exporter = _two_accounts(tmp_path, {"email_skipped": 1})
+    sent = []
+    _install_dummy_smtp(monkeypatch, sent)
+    assert sorted(exporter.backlog_recipients()) == ["ana@example.org", "b@example.com"]
+    assert exporter.send_skipped() == {"sent": 2, "emails": 2}
+    assert {m["To"]: [a.get_filename() for a in m.iter_attachments()] for m in sent} == {
+        "b@example.com": ["main.pdf"], "ana@example.org": ["ana.pdf"],
+    }
+    assert _sent_flags(config) == {"main": True, "ana": True}
+
+
+def test_only_the_own_recipient_settles_an_invoice(tmp_path, monkeypatch):
+    config, exporter = _two_accounts(tmp_path, {"email_skipped": 1})
+    _install_dummy_smtp(monkeypatch, [])
+    pdfs = sorted(config.invoice_path.glob("*.pdf"))
+    exporter.send_selection(pdfs, "b@example.com")
+    assert _sent_flags(config) == {"main": True, "ana": False}
+    exporter.send_single(config.invoice_path / "ana.pdf")
+    assert _sent_flags(config) == {"main": True, "ana": True}

@@ -3,6 +3,7 @@ import os
 from datetime import datetime
 
 import pytest
+import requests
 
 from app import api
 from app.downloader import InvoiceDownloader
@@ -821,6 +822,36 @@ class TestSubscriptionProducts:
         tesla = FakeSubscriptions(CPF1=api.TeslaAPIError("HTTP 500"), FSD1=[("C1", self.MAY)])
         report, stored = self.sync(tmp_path, tesla)
         assert stored == {} and len(report.errors) == 1 and tesla.asked == ["$CPF1"]
+
+    @staticmethod
+    def http_error(status):
+        error = api.TeslaAPIError(f"HTTP {status}")
+        response = requests.Response()
+        response.status_code = status
+        error.__cause__ = requests.exceptions.HTTPError(response=response)
+        return error
+
+    def test_fsd_is_fetched(self, tmp_path):
+        tesla = FakeSubscriptions(CPF1=[("C1", self.MAY)], APF2=[("F1", self.MAY)])
+        assert self.sync(tmp_path, tesla)[1] == {"C1": "connectivity", "F1": "fsd"}
+
+    @pytest.mark.parametrize("status, errors", [(400, 0), (404, 0), (500, 1)])
+    def test_a_car_without_the_subscription_is_no_error(self, tmp_path, products, status, errors):
+        tesla = FakeSubscriptions(CPF1=[("C1", self.MAY)], FSD1=self.http_error(status))
+        report, stored = self.sync(tmp_path, tesla)
+        assert stored == {"C1": "connectivity"} and len(report.errors) == errors
+
+    def test_a_refusal_is_an_error_if_there_were_invoices(self, tmp_path, products):
+        tesla = FakeSubscriptions(CPF1=[("C1", self.MAY)], FSD1=[("F1", self.MAY)])
+        assert self.sync(tmp_path, tesla)[0].errors == []
+        tesla.by_code["$FSD1"] = self.http_error(400)
+        assert len(self.sync(tmp_path, tesla)[0].errors) == 1
+
+    def test_fsd_without_premium_connectivity(self, tmp_path, products):
+        # Refused is not down: the other subscription is fetched, the error stays
+        tesla = FakeSubscriptions(CPF1=self.http_error(400), FSD1=[("F1", self.MAY)])
+        report, stored = self.sync(tmp_path, tesla)
+        assert stored == {"F1": "fsd"} and len(report.errors) == 1
 
     def test_new_ids_for_stored_invoices_are_recognized(self, tmp_path):
         tesla = FakeSubscriptions(CPF1=[("C1", self.MAY), ("C2", self.MAY)])

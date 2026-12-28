@@ -3,11 +3,13 @@ import smtplib
 import ssl
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime
 from email.message import EmailMessage
 from pathlib import Path
 
 from app import documents, storage
+from app.accounts import owner_of
 from app.config import Config
 from app.privacy import redact_vin
 
@@ -55,8 +57,15 @@ class EmailExporter:
     is retried on the next cycle (issue #6 semantics).
     """
 
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, account_recipient: Callable[[str], str] = lambda _: ""):
+        """``account_recipient``: the own recipient of an account's invoices,
+        by account id; "" for the configured one."""
         self.config = config
+        self._account_recipient = account_recipient
+
+    def recipient_for(self, metadata: dict) -> str:
+        """Where an invoice is meant to go."""
+        return self._account_recipient(owner_of(metadata)) or self.config.email_to
 
     @property
     def is_configured(self) -> bool:
@@ -147,6 +156,7 @@ class EmailExporter:
         parts = [p for p in (
             date,
             (metadata.get("type") or "").capitalize(),
+            documents.product_name(metadata),
             self._fmt_amount(metadata),
         ) if p]
         if parts:
@@ -159,6 +169,8 @@ class EmailExporter:
             lines.append(f"Date:      {self._fmt_date(metadata['date'])}")
         if metadata.get("type"):
             lines.append(f"Type:      {metadata['type'].capitalize()}")
+        if product := documents.product_name(metadata):
+            lines.append(f"Product:   {product}")
         vehicle = metadata.get("vehicle_name") or metadata.get("vin")
         if vehicle:
             lines.append(f"Vehicle:   {vehicle}")
@@ -194,7 +206,8 @@ class EmailExporter:
             kind = (metadata.get("type") or "invoice").ljust(12)
             amount = self._fmt_amount(metadata)
             vehicle = metadata.get("vehicle_name") or metadata.get("vin") or ""
-            lines.append(f"    {date}  {kind}  {amount or '-':>14}  {vehicle}  ({pdf.name})")
+            what = ", ".join(filter(None, (vehicle, documents.product_name(metadata))))
+            lines.append(f"    {date}  {kind}  {amount or '-':>14}  {what}  ({pdf.name})")
             try:
                 cost = float(metadata.get("total_cost") or 0)
             except (TypeError, ValueError):
@@ -245,9 +258,10 @@ class EmailExporter:
         return smtp
 
     def _send_one(self, smtp: smtplib.SMTP, pdf: Path, to: str | None = None) -> None:
-        recipient = to or self.config.email_to
         metadata_path = pdf.with_suffix(".json")
         metadata = self._read_metadata(metadata_path)
+        meant_for = self.recipient_for(metadata)
+        recipient = to or meant_for
 
         email = EmailMessage()
         email["From"] = self.config.email_from
@@ -267,13 +281,14 @@ class EmailExporter:
         logger.info(f"Sent invoice {redact_vin(pdf.name)} by email")
         # A manual send of a previously skipped invoice resolves the skip,
         # but only if it reached the recipient the skip was about.
-        self._record_sent(metadata_path, recipient, resolves=self._is_configured_recipient(recipient))
+        self._record_sent(metadata_path, recipient, resolves=self._reaches(recipient, meant_for))
 
-    def _is_configured_recipient(self, recipient: str) -> bool:
+    @staticmethod
+    def _reaches(recipient: str, meant_for: str) -> bool:
         def addresses(value: str) -> set[str]:
             return {a.strip().lower() for a in value.split(",") if a.strip()}
 
-        configured = addresses(self.config.email_to)
+        configured = addresses(meant_for)
         # Without one, the manual send is the only destination there is
         return not configured or configured <= addresses(recipient)
 
@@ -374,21 +389,37 @@ class EmailExporter:
 
     def send_skipped(self, to: str | None = None) -> dict:
         """Send all skipped invoices combined, batched into as few emails as
-        the size limits allow. Errors propagate to the caller (UI-triggered).
+        the size limits allow: to ``to``, or each account's to its recipient.
+        Errors propagate to the caller (UI-triggered).
         Returns ``{"sent": <invoices>, "emails": <messages>}``."""
-        recipient = (to or self.config.email_to).strip()
         with _SEND_LOCK:
-            # Whoever it goes to: sending the backlog is what clears it
-            return self._send_combined(self._skipped_invoices(), recipient, resolves=True, backlog=True)
+            skipped = self._skipped_invoices()
+            groups = {to.strip(): skipped} if to else self._by_recipient(skipped)
+            result = {"sent": 0, "emails": 0}
+            for recipient, pdfs in groups.items():
+                # Whoever it goes to: sending the backlog is what clears it
+                part = self._send_combined(pdfs, recipient, backlog=True)
+                result = {k: result[k] + part[k] for k in result}
+            return result
+
+    def _by_recipient(self, pdfs: list[Path]) -> dict[str, list[Path]]:
+        groups: dict[str, list[Path]] = {}
+        for pdf in pdfs:
+            groups.setdefault(self.recipient_for(self._read_metadata(pdf.with_suffix(".json"))), []).append(pdf)
+        return groups
+
+    def backlog_recipients(self) -> list[str]:
+        """Who gets something if the backlog is sent without a recipient."""
+        return list(self._by_recipient(self._skipped_invoices()))
 
     def send_selection(self, pdfs: list[Path], to: str) -> dict:
         """Send chosen invoices combined. Like a single manual send, it only
         counts as *the* email of an invoice if the configured recipient got
         it. Returns the same as ``send_skipped``."""
         with _SEND_LOCK:
-            return self._send_combined(pdfs, to, resolves=self._is_configured_recipient(to), backlog=False)
+            return self._send_combined(pdfs, to, backlog=False)
 
-    def _send_combined(self, pdfs: list[Path], recipient: str, resolves: bool, backlog: bool) -> dict:
+    def _send_combined(self, pdfs: list[Path], recipient: str, backlog: bool) -> dict:
         if not pdfs:
             return {"sent": 0, "emails": 0}
 
@@ -423,7 +454,9 @@ class EmailExporter:
                 smtp.send_message(email)
 
                 for pdf in batch:
-                    self._record_sent(pdf.with_suffix(".json"), recipient, resolves=resolves)
+                    path = pdf.with_suffix(".json")
+                    meant_for = self.recipient_for(self._read_metadata(path))
+                    self._record_sent(path, recipient, resolves=backlog or self._reaches(recipient, meant_for))
                 sent += len(batch)
                 logger.info(f"Sent combined export email {index}/{len(batches)} with {len(batch)} invoice(s)")
 

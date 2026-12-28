@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 # Bump whenever the metadata/PDF-extraction logic changes: sidecar JSON files
 # with an older (or missing) meta_version are considered stale and re-derived
 # on the next sync or rescan.
-METADATA_VERSION = 5
+METADATA_VERSION = 6
 
 # Only real currency codes (the countries Tesla sells in): with "any three
 # capitals", "CAL 94304" in an address was read as an amount of 94,304 CAL.
@@ -212,16 +212,30 @@ class InvoiceDownloader:
         def subscriptions(vin: str, name: str) -> int:
             failures = 0
             seen: set[str] = set()
+            problem: api.TeslaAPIError | None = None
             # If one code fails, those after it are not asked: without its
             # invoices there is no telling which of theirs are really theirs.
             for code, product in api.SUBSCRIPTION_PRODUCTS.items():
-                answer = self.client.get_subscription_invoices(vin, code)
+                try:
+                    answer = self.client.get_subscription_invoices(vin, code)
+                except api.TeslaAPIError as e:
+                    if not e.refused:
+                        raise
+                    # Not offered for this car or country, which is no problem
+                    # unless there were invoices of it before
+                    if code == api.OPTION_CODE_SUBSCRIPTION or self._has_product(vin, product):
+                        problem = problem or e
+                    else:
+                        logger.info(f"Tesla has no '{product}' subscription for '{name or 'this vehicle'}'")
+                    continue
                 if not isinstance(answer, dict):
                     raise api.TeslaAPIError(f"unexpected answer of type {type(answer).__name__}")
                 invoices = answer.get("data") or []
                 new = [i for i in invoices if str(i.get("InvoiceId") or "") not in seen]
                 seen.update(str(i["InvoiceId"]) for i in invoices if i.get("InvoiceId"))
                 failures += self._save_subscription_invoices(new, month_set, vin, name, product)
+            if problem:
+                raise problem
             return failures
 
         checked_vins = set()
@@ -723,6 +737,10 @@ class InvoiceDownloader:
             json_path = pdf_path.with_suffix(".json")
             existing = self._read_json(json_path)
         return pdf_path, json_path, existing
+
+    def _has_product(self, vin: str, product: str) -> bool:
+        metas = map(storage.read_json_cached, storage.sidecars(self.config.invoice_path))
+        return any(m.get("vin") == vin and m.get("product") == product for m in metas)
 
     def _same_day(self, stem: str) -> list[Path]:
         """The stored PDFs of this car and day, of the same kind (a credit

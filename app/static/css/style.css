@@ -179,6 +179,7 @@ main { max-width: 78rem; margin: 0 auto; padding: 1.5rem; }
 .account-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; padding: 0.5rem 0; border-bottom: 1px solid var(--border); }
 .account-list .account-name { font-weight: 600; }
 .account-list .account-state { flex: 1 1 10rem; }
+.account-list .account-recipient { order: 1; flex: 1 0 100%; font-size: 0.8rem; color: var(--muted); overflow-wrap: anywhere; }
 .account-list .connected { color: var(--green); }
 .account-list .disconnected { color: var(--amber); }
 .auth-name { display: flex; flex-direction: column; gap: 0.25rem; margin-bottom: 0.75rem; font-size: 0.85rem; }

@@ -75,6 +75,7 @@ Runs anywhere Docker runs — or as a
 - **Several Tesla accounts** — add a partner's or a company account under
   *Maintenance → Add another Tesla account*; every account syncs into the same
   dashboard, and an account filter appears as soon as there is more than one.
+  With *Email recipient*, an account's invoices go to its own address instead of `EMAIL_TO`.
   Extra accounts keep their tokens in `secrets/accounts/` next to
   `refresh_token.txt`, so mount the whole `secrets` directory, not just the file.
 - **Installable as an app (PWA)** — open the dashboard in your browser and use
@@ -151,11 +152,11 @@ sign in from the dashboard.
 | `TZ` | UTC | Time zone for timestamps and month boundaries, e.g. `Europe/Vienna` |
 | `POLLING_INTERVAL` | `60` | Minutes between checks for new invoices. Tesla issues them hours after charging, so more often gains nothing |
 | `ENABLE_CHARGING_INVOICE` | `true` | Download charging (Supercharging) invoices; disable to only fetch subscription invoices |
-| `ENABLE_SUBSCRIPTION_INVOICE` | `true` | Also download subscription (e.g. Premium Connectivity) invoices. Disabling **both** types is allowed and pauses all downloads — syncs then only verify the Tesla connection, and the dashboard shows a banner |
+| `ENABLE_SUBSCRIPTION_INVOICE` | `true` | Also download subscription invoices (Premium Connectivity, FSD / TAD). Disabling **both** types is allowed and pauses all downloads — syncs then only verify the Tesla connection, and the dashboard shows a banner |
 | `DEFAULT_CURRENCY` | auto | Preferred dashboard currency (e.g. `EUR`); auto-detected when empty |
 | `LANGUAGE` | browser | Default dashboard language (`en`, `de`); the EN/DE toggle in the dashboard overrides it per user |
 | `ENABLE_EMAIL_EXPORT` | `false` | Email every new invoice, exactly once |
-| `EMAIL_FROM` / `EMAIL_TO` | – | Sender / recipient for the email export |
+| `EMAIL_FROM` / `EMAIL_TO` | – | Sender / recipient for the email export. Separate several recipients with commas; each Tesla account can have its own (Maintenance tab) |
 | `EMAIL_SERVER` / `EMAIL_SERVER_PORT` | – / `587` | SMTP server and port. **Maintenance → Send test email** checks the settings |
 | `EMAIL_SECURITY` | `auto` | `auto` (TLS on port 465, otherwise STARTTLS), `starttls`, `tls`, or `none` for a relay in your own network without encryption |
 | `ALERT_EMAIL_TO` | – | Send a message here when syncing stops working (standalone; Home Assistant shows a notification) |
@@ -202,7 +203,7 @@ The dashboard is a thin client over a small REST API you can use directly:
 | `GET /api/invoices/{filename}/fees` | Tesla's individual fees of a charging invoice |
 | `POST /api/email/{filename}` | Email one invoice; JSON body `{"to": "…"}` overrides the configured recipient |
 | `POST /api/email/test` | Send a test message (JSON body `{"to": "…"}` optional) |
-| `POST /api/email/send-skipped` | Email all skipped invoices as a combined, batched export (JSON body `{"to": "…"}` optional) |
+| `POST /api/email/send-skipped` | Email all skipped invoices as a combined, batched export: to `{"to": "…"}`, or without it each account's to its recipient |
 | `GET /api/files`, `GET /api/files/{filename}/preview` | List stored files; the text of one of them, or the page width of a PDF (Files tab) |
 | `DELETE /api/files/{filename}?block=true` | Delete one stored PDF (its metadata and raw data files are deleted too); `block` keeps later syncs from downloading it again |
 | `POST /api/files/allow-deleted` | Undo `block` for all deleted invoices |
@@ -210,7 +211,7 @@ The dashboard is a thin client over a small REST API you can use directly:
 | `POST /api/auth/login/start` | Begin an interactive Tesla login; returns the URL to open |
 | `POST /api/auth/login/complete` | Finish the login (JSON body `{"callback_url": "…"}`) and store the token |
 | `POST /api/auth/token` | Store a pasted refresh token (JSON body `{"refresh_token": "…"}`), verified with Tesla first |
-| `PATCH /api/accounts/{id}` / `DELETE /api/accounts/{id}` | Rename (`{"name": "…"}`) or remove an added account; its invoices stay |
+| `PATCH /api/accounts/{id}` / `DELETE /api/accounts/{id}` | Change the name (`{"name": "…"}`) or email recipient (`{"email_to": "…"}`, empty for `EMAIL_TO`) of an account, or remove an added one; its invoices stay |
 | `POST /api/debug/{check}`, `GET /api/debug` | Only with `DEBUG_MODE`: start one of the fixed checks; whether it is still running, and its report |
 | `GET /health` | Health check (used by the HA watchdog and Docker) |
 

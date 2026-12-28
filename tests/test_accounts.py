@@ -1,6 +1,6 @@
 import pytest
 
-from app.accounts import DEFAULT_ID, AccountError, AccountRegistry, account_id_for_sub, owner_of
+from app.accounts import DEFAULT_ID, AccountError, AccountRegistry, account_id_for_sub, clean_recipients, owner_of
 from app.api import TokenManager
 
 from .helpers import make_config, make_jwt
@@ -94,3 +94,27 @@ def test_user_id_reads_env_token_and_is_empty_without_tokens(tmp_path):
     assert TokenManager(make_config(tmp_path)).user_id() == ""
     config = make_config(tmp_path, env_refresh_token=make_jwt({"sub": "user-1"}))
     assert TokenManager(config).user_id() == "user-1"
+
+
+def test_recipient_survives_renaming_and_reconnecting(tmp_path):
+    registry = AccountRegistry(make_config(tmp_path))
+    ana = registry.adopt(stage_login(registry, "user-2"), None, "Ana", "user-2")
+    registry.set_recipient(ana.id, " ana@example.org; office@example.org ")
+    registry.set_recipient(DEFAULT_ID, "me@example.org")
+
+    registry.rename(ana.id, "Ana M.")
+    registry.adopt(stage_login(registry, "user-2"), ana.id, None, "user-2")
+    registry.adopt(stage_login(registry, "user-3"), None, "Pedro", "user-3")
+    assert {a.name: a.email_to for a in registry.accounts()} == {
+        "": "me@example.org", "Ana M.": "ana@example.org, office@example.org", "Pedro": "",
+    }
+    registry.set_recipient(ana.id, "")
+    assert registry.get(ana.id).email_to == ""
+    with pytest.raises(AccountError):
+        registry.set_recipient("nope", "a@example.org")
+
+
+@pytest.mark.parametrize("text", ["nobody", "a@b, nobody", "a@b\nBcc: c@d", "Ana <a@b>", "a@b c@d"])
+def test_bad_recipients_are_refused(text):
+    with pytest.raises(AccountError):
+        clean_recipients(text)

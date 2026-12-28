@@ -28,6 +28,7 @@ from app.api import (
     OPTION_CODE_SUBSCRIPTION,
     OWNERSHIP_URL,
     PRODUCTS_URL,
+    SUBSCRIPTION_PRODUCTS,
     ProbeResult,
     TeslaAPIClient,
     dig,
@@ -56,7 +57,7 @@ _PRODUCT_LISTS = (
 )
 # Tried in addition to the codes found there: known codes of Autopilot and
 # Full Self-Driving, which may or may not work for invoices.
-_CANDIDATE_CODES = ("$APF2", "$APPF", "$APPB", "$APBS", "$APF1", "$APFB", "$APB1", "$CPF0")
+_CANDIDATE_CODES = ("$APPF", "$APPB", "$APBS", "$APF1", "$APFB", "$APB1", "$CPF0")
 
 _CODE_RE = re.compile(r"\$[A-Z0-9]{3,6}")
 # In a field for codes, there may be several, and without the "$"
@@ -282,7 +283,7 @@ def check_subscriptions(report: Report) -> None:
             report.answer(path, result)
             named.update(dict.fromkeys(option_codes(result.body)))
         report.add(f"- product codes named there: {', '.join(named) or 'none'}")
-        codes = list(dict.fromkeys([OPTION_CODE_SUBSCRIPTION, *named, *_CANDIDATE_CODES]))
+        codes = list(dict.fromkeys([*SUBSCRIPTION_PRODUCTS, *named, *_CANDIDATE_CODES]))
 
         report.add()
         report.add("Invoices by product code:")
@@ -458,6 +459,7 @@ def check_stored(report: Report) -> None:
             repeated = len(documents.repeated_filenames(group))
             report.add(f"- counted with another document of the same session: {repeated}")
         else:
+            count("product", lambda m: m.get("product"), group)
             report.add(f"- credit notes: {sum(bool(m.get('is_credit_note')) for m in group)}")
 
     unread = [
