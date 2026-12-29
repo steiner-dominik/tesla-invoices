@@ -1,4 +1,10 @@
 <!-- https://developers.home-assistant.io/docs/apps/presentation#keeping-a-changelog -->
+## 2026.12.9
+
+- Dutch subscription invoices since December 2024 show their price again (Tesla
+  changed the label of the total). Thanks to @Slijkhuis for the fix! Prices that are
+  missing are filled in by the one full sync that runs after the update.
+
 ## 2026.12.8
 
 New: charging sessions without an invoice.
