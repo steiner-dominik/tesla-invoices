@@ -1,5 +1,7 @@
 import base64
 import json
+import struct
+from datetime import datetime
 from pathlib import Path
 
 from app.config import Config
@@ -50,3 +52,31 @@ def make_pdf(*lines: str) -> bytes:
         xref,
         len(out),
     )
+
+
+def _field(number: int, wire: int, value) -> bytes:
+    """One protobuf field."""
+
+    def varint(n: int) -> bytes:
+        out = b""
+        while n > 0x7F:
+            out, n = out + bytes([n & 0x7F | 0x80]), n >> 7
+        return out + bytes([n])
+
+    body = {
+        0: lambda: varint(value), 2: lambda: varint(len(value)) + value, 5: lambda: struct.pack("<f", value),
+    }[wire]()
+    return varint(number << 3 | wire) + body
+
+
+def cached_data(
+    cost: float, currency: str, when: datetime, price: float = 0, *, charging_since: datetime | None = None
+) -> str:
+    """A car's cached state as in Tesla's car list, with its last paid charge.
+    ``charging_since``: it is at a fast charger, and the state is that old."""
+    state = _field(114, 0, 75) + _field(183, 5, cost) + _field(184, 2, currency.encode())
+    state += _field(185, 5, price) + _field(190, 2, _field(1, 0, int(when.timestamp())))
+    if charging_since:
+        state += _field(1, 2, _field(5, 2, b"")) + _field(110, 0, 1)
+        state += _field(44, 2, _field(1, 0, int(charging_since.timestamp())))
+    return base64.b64encode(_field(2, 2, b"other") + _field(3, 2, state) + _field(999, 0, 1)).decode()
