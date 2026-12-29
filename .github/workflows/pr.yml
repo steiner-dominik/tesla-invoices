@@ -7,8 +7,8 @@ permissions:
 
 jobs:
   title:
-    uses: steiner-dominik/.github/.github/workflows/pr-title.yml@9b822632714abb272d1ada5b018823f1701cff0a # 2026.12.4
+    uses: steiner-dominik/.github/.github/workflows/pr-title.yml@a0fd417f3649a8bb9ca50c281c9aa0f6a67da6f6 # 2026.12.5
     permissions:
       pull-requests: write
   dependencies:
-    uses: steiner-dominik/.github/.github/workflows/dependency-review.yml@9b822632714abb272d1ada5b018823f1701cff0a # 2026.12.4
+    uses: steiner-dominik/.github/.github/workflows/dependency-review.yml@a0fd417f3649a8bb9ca50c281c9aa0f6a67da6f6 # 2026.12.5
