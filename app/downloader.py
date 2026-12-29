@@ -478,7 +478,7 @@ class InvoiceDownloader:
             "without_invoice": documents.NO_INVOICE,
         }
         self._write_bare(name, metadata)
-        self._save_raw(directory / name, session, {})
+        self._save_raw(directory / name, {"document": {}, "session": session})
         self._replace_bare((directory / name).with_suffix(".json"), metadata)
 
     def _save_reported_charge(self, vehicle: dict, vin: str, months: set[tuple[int, int]] | None) -> None:
@@ -509,6 +509,11 @@ class InvoiceDownloader:
         )
         if not existing:
             logger.info("Saving the last charge the car reports; Tesla lists no session for it")
+        path = self.config.invoice_path / name
+        if existing.get("total_cost") != charge.cost or not storage.raw_path(path).exists():
+            # Not with every sync: fields that have nothing to do with the
+            # charge, such as whether the car is parked, change all the time
+            self._save_raw(path, last_charge.raw(vehicle))
         self._write_bare(name, {
             **self._ownership(existing),
             "type": "charging",
@@ -551,7 +556,19 @@ class InvoiceDownloader:
             **self._charging_fee_metadata(session),
             "site_name": session.get("siteLocationName", ""),
             "charge_session_id": str(session.get("chargeSessionId") or ""),
+            "credit": self._credit(session),
+            # Another car make at a Supercharger: it has no VIN
+            "non_tesla": session.get("vehicleMakeType") == "NON_TESLA",
         }
+
+    @staticmethod
+    def _credit(session: dict) -> str:
+        """The free Supercharging used for the session, as Tesla gives it away
+        (e.g. for a referral): "150 km". It may have covered only part of it."""
+        credit = session.get("credit")
+        if not isinstance(credit, dict) or not credit.get("distance"):
+            return ""
+        return f"{credit['distance']:g} {credit.get('distanceUnit') or 'km'}"
 
     def _save_one_charging_invoice(
         self, session: dict, invoice: dict, session_dt: datetime, vin: str | None, vehicle_name: str
@@ -599,7 +616,7 @@ class InvoiceDownloader:
             **self._session_metadata(session, session_dt, vin, vehicle_name, base_name, country_code),
         }
         self._write_metadata(local_json_path, metadata)
-        self._save_raw(local_pdf_path, session, invoice)
+        self._save_raw(local_pdf_path, {"document": invoice, "session": session})
         self._replace_bare(local_json_path, metadata)
 
         if local_pdf_path.exists():
@@ -635,11 +652,11 @@ class InvoiceDownloader:
             time.sleep(0.01)  # reading PDFs holds the GIL; keeps /health responsive
 
     @staticmethod
-    def _save_raw(pdf_path: Path, session: dict, invoice: dict) -> None:
+    def _save_raw(pdf_path: Path, data: dict) -> None:
         """Keep what Tesla reported about this document, for bug reports. A
         diagnostic aid only: failing to write it must not cost the invoice."""
         path = storage.raw_path(pdf_path)
-        raw = documents.mask_private({"document": invoice, "session": session})
+        raw = documents.mask_private(data)
         try:
             if storage.read_json(path) != raw:  # spares flash storage
                 storage.write_json_atomic(path, raw)
@@ -1037,4 +1054,5 @@ class InvoiceDownloader:
             "is_credit_note": is_credit_note,
         }
         self._write_metadata(local_json_path, metadata)
+        self._save_raw(local_pdf_path, {"document": invoice})
         deletions.forget(self.config.invoice_path, local_pdf_path.name)

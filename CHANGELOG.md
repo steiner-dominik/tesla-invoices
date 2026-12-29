@@ -2,8 +2,16 @@
 ## 2026.12.9
 
 - Dutch subscription invoices since December 2024 show their price again (Tesla
-  changed the label of the total). Thanks to @Slijkhuis for the fix! Prices that are
-  missing are filled in by the one full sync that runs after the update.
+  changed the label of the total). Thanks to @Slijkhuis for the fix!
+- The Files tab has the raw data of subscription invoices, too, and of charges only
+  the car reported.
+- Sessions paid with free Supercharging credit say so ("Credit", e.g. 150 km), also in
+  the CSV column `note`. They no longer count towards the average price per kWh, which
+  they made look too low.
+- Sessions of another car make at a Supercharger show "Non-Tesla" instead of the name
+  of your Tesla account.
+- There is nothing to do: the first start after the update runs one full sync in the
+  background, which fills in missing prices and adds all this to what is stored already.
 
 ## 2026.12.8
 

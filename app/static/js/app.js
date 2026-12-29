@@ -196,8 +196,9 @@ function rowLocation(item) {
 
 // Invoices not tied to a car (charging on other networks, e.g. IONITY)
 // are filed under their account's name, so the vehicle filter reaches them.
+// So were cars of other makes at a Supercharger, before that was stored.
 function rowVehicle(item) {
-    return item.vehicle_name || item.vin || accountName(rowAccount(item));
+    return item.vehicle_name || item.vin || (item.non_tesla ? t('non_tesla') : accountName(rowAccount(item)));
 }
 
 // Tesla can attach an internal document to a charging session next to the
@@ -316,7 +317,8 @@ function missingPdf(item) {
 function pricePerKwh(item) {
     const kwh = item.energy_kwh || 0;
     const cost = item.charging_cost ?? item.total_cost ?? 0;
-    if (item.type !== 'charging' || kwh <= 0 || cost <= 0) return null;
+    // With a credit, the cost is not what this energy costs
+    if (item.type !== 'charging' || kwh <= 0 || cost <= 0 || item.credit) return null;
     return item.price_per_kwh || cost / kwh;
 }
 
@@ -362,7 +364,7 @@ function filteredData(anyYear = false) {
         if (q) {
             const haystack = [rowLocation(item), item.description, productName(item), rowVehicle(item), item.type,
                 item.filename, item.date, isInternal(item) ? t('doc_internal') : '',
-                item.without_invoice ? missingPdf(item)[0] : ''].join(' ').toLowerCase();
+                item.without_invoice ? missingPdf(item)[0] : '', item.credit ? t('credit') : ''].join(' ').toLowerCase();
             if (!haystack.includes(q)) return false;
         }
         return true;
@@ -774,6 +776,7 @@ function renderTable(data) {
         const typeText = (severalProducts && productName(item)) || (item.type ? t('type_' + item.type) : '-');
         typeTd.append(badge(isCharging ? 'charging' : 'subscription', typeText, productName(item)));
         if (isInternal(item)) typeTd.append(' ', badge('internal', t('doc_internal')));
+        if (item.credit) typeTd.append(' ', badge('internal', t('credit'), t('credit_used', { credit: item.credit })));
         const mailed = summary.email_configured ? emailStatus(item) : '';
         if (mailed) {
             const mark = { sent: '✉ ✓', skipped: '✉ –', waiting: '✉ …' }[mailed];
@@ -983,7 +986,7 @@ function renderDetails(item, fees) {
     add(t('th_date'), fmtTimestamp(item.date));
     add(t('th_type'), [t('type_' + item.type), productName(item), isInternal(item) ? t('doc_internal') : '']
         .filter(Boolean).join(' · '));
-    add(t('th_vehicle'), item.vehicle_name);
+    add(t('th_vehicle'), item.vehicle_name || (item.non_tesla ? t('non_tesla') : ''));
     add('VIN', item.vin);
     if (accounts().length > 1) add(t('account_title'), accountName(rowAccount(item)));
     add(t('th_location'), [rowLocation(item), item.site_name ? item.country : ''].filter(Boolean).join(' · '));
@@ -992,6 +995,7 @@ function renderDetails(item, fees) {
     }
     if (item.charging_minutes) add(t('details_duration'), fmtMinutes(item.charging_minutes));
     if (rate !== null) add(t('th_perkwh'), fmtMoney(rate) + ' ' + currency);
+    add(t('credit'), item.credit);
     add(t('th_cost'), fmtCost(item));
 
     const parts = [list];

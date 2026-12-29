@@ -326,3 +326,73 @@ def test_reports_of_another_car_do_not_match(config):
     tesla = Tesla(REPORT)
     tesla.history[None] = [other]
     assert len(sync(config, tesla)) == 2
+
+
+# ---------- raw data, credits, non-Teslas ----------
+
+
+def raw_of(config, meta):
+    return storage.raw_path(config.invoice_path / meta["filename"])
+
+
+def test_keeps_what_the_car_reported(config):
+    tesla = Tesla(REPORT)
+    path = raw_of(config, sync(config, tesla)[0])
+    assert json.loads(path.read_text()) == {"charge_state": {
+        "183 (cost)": 6412.35, "184 (currency)": "HUF", "185 (price per kWh)": 155,
+        "190 (time)": WHEN.isoformat(),
+    }}
+    # Not rewritten with every sync, but there again if it is missing
+    before = path.stat().st_mtime_ns
+    sync(config, tesla)
+    assert path.stat().st_mtime_ns == before
+    path.unlink()
+    sync(config, tesla)
+    assert path.exists()
+    # It goes when the invoice comes
+    tesla.history[CAR] = [session(invoice=True)]
+    sync(config, tesla)
+    assert not path.exists() and len(list(config.invoice_path.glob("*.raw.json"))) == 1
+
+
+def test_raw_data_leaves_out_home_and_copes_with_anything():
+    from .helpers import _field
+
+    state = _field(176, 2, b"home") + _field(187, 2, b"\xff\xfe") + _field(188, 2, "Győr".encode())
+    state += _field(190, 2, b"\x80") + _field(199, 0, 7) + _field(200, 5, float("nan"))
+    data = base64.b64encode(_field(3, 2, state)).decode()
+    assert last_charge.raw({"cached_data": data}) == {"charge_state": {
+        "187": "fffe", "188": "Győr", "190 (time)": "80", "199": 7, "200": "nan",
+    }}
+    for broken in (None, "", "!", 5):
+        assert last_charge.raw({"cached_data": broken}) == {"charge_state": {}}
+
+
+def test_subscriptions_keep_raw_data_too(config):
+    tesla = Tesla()
+    tesla.subscriptions[CAR] = {"data": [{
+        "InvoiceId": "S1", "InvoiceDate": "2026-10-01T00:00:00", "InvoiceFileName": "x.pdf",
+        "SubscriptionId": "secret", "InvoiceType": "INVOICE",
+    }]}
+    [meta] = sync(config, tesla)
+    document = json.loads(raw_of(config, meta).read_text())["document"]
+    assert (document["InvoiceId"], document["InvoiceType"], document["SubscriptionId"]) == ("S1", "INVOICE", "***")
+
+
+@pytest.mark.parametrize("credit, text", [
+    ({"distance": 150, "distanceUnit": "km"}, "150 km"), ({"distance": 93.5, "distanceUnit": "mi"}, "93.5 mi"),
+    ({"distance": 0}, ""), (None, ""), ("odd", ""),
+])
+def test_credits(config, credit, text):
+    [meta] = sync(config, Tesla(sessions=[session(invoice=True, credit=credit)]))
+    assert meta["credit"] == text
+    assert documents.note(meta) == (f"credit used: {text}" if text else "")
+
+
+def test_annon_tesla_is_told_apart(config):
+    tesla = Tesla()
+    tesla.history[None] = [
+        session("1", cost=0) | {"vin": None, "vehicleMakeType": "NON_TESLA"},
+        session("2", cost=0) | {"vin": None, "vehicleMakeType": None, "operator": "IONITY"},
+    ]
+    assert {m["charge_session_id"]: m["non_tesla"] for m in sync(config, tesla)} == {"1": True, "2": False}

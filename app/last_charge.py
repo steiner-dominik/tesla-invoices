@@ -30,6 +30,10 @@ _CHARGE_STATE = 3
 _CHARGING_STATE, _STATE_TIME, _FAST_CHARGER = 1, 44, 110
 _COST, _CURRENCY, _PRICE, _TIME = 183, 184, 185, 190
 _STARTING, _CHARGING = 4, 5  # ChargingState
+_NAMES = {_COST: "cost", _CURRENCY: "currency", _PRICE: "price per kWh", _TIME: "time"}
+# Up to here, Tesla's own vehicle-command documents the fields of ChargeState.
+# Among those are the coordinates of home and work.
+_LAST_DOCUMENTED = 178
 
 _VARINT, _FIXED64, _BYTES, _FIXED32 = 0, 1, 2, 5
 _MAX_LENGTH = 1_000_000  # of the text; it had 4,568 characters
@@ -139,16 +143,47 @@ def read(vehicle: Any, now: datetime | None = None) -> LastCharge | None:
     return LastCharge(time, round(cost, 2), currency, round(price or 0, 4))
 
 
-def undocumented_fields(vehicle: dict) -> list[str]:
-    """For bug reports: which fields the charge state has beyond the documented
-    ones (up to 178), and their wire types, but not what is in them."""
-    names = {_VARINT: "number", _FIXED32: "float", _FIXED64: "double", _BYTES: "bytes"}
+def _undocumented(vehicle: dict) -> list[tuple[int, int, Any]]:
     try:
         data = base64.b64decode(str(vehicle.get("cached_data") or "") + "==")
         state = _message(data).get((_CHARGE_STATE, _BYTES), b"")
-        return [f"{number} {names[wire]}" for number, wire, _ in _fields(state) if number > 178]
+        return [field for field in _fields(state) if field[0] > _LAST_DOCUMENTED]
     except (binascii.Error, ValueError, IndexError):
         return []
+
+
+def undocumented_fields(vehicle: dict) -> list[str]:
+    """For bug reports: which fields the charge state has beyond the documented
+    ones, and their wire types, but not what is in them."""
+    names = {_VARINT: "number", _FIXED32: "float", _FIXED64: "double", _BYTES: "bytes"}
+    return [f"{number} {names[wire]}" for number, wire, _ in _undocumented(vehicle)]
+
+
+def raw(vehicle: dict) -> dict[str, Any]:
+    """What the car reported, to be kept next to the entry made from it: the
+    undocumented fields of the charge state by number, as far as they are known
+    with a name. A later version may learn to read more of them."""
+
+    def value(number: int, wire: int, content: Any) -> Any:
+        if wire == _VARINT:
+            return content
+        if wire in (_FIXED32, _FIXED64):
+            result = struct.unpack("<f" if wire == _FIXED32 else "<d", content)[0]
+            # A 32-bit float is only good for seven digits
+            return float(f"{result:.{7 if wire == _FIXED32 else 15}g}") if math.isfinite(result) else str(result)
+        if number == _TIME and (time := _time({(number, wire): content}, number)):
+            return time.isoformat()
+        text = content.decode("utf-8", "replace")
+        return text if text.isprintable() and "\ufffd" not in text else content.hex()
+
+    fields = {}
+    for number, wire, content in _undocumented(vehicle):
+        name = f"{number} ({_NAMES[number]})" if number in _NAMES else str(number)
+        try:
+            fields[name] = value(number, wire, content)
+        except (ValueError, IndexError, OverflowError, OSError):
+            fields[name] = content.hex()
+    return {"charge_state": fields}
 
 
 def _same_cost(charge: LastCharge, meta: dict) -> bool:
