@@ -5,7 +5,7 @@ from datetime import datetime
 import pytest
 import requests
 
-from app import api
+from app import api, storage
 from app.downloader import InvoiceDownloader
 from tests.helpers import make_config, make_pdf
 
@@ -804,7 +804,7 @@ class TestSubscriptionProducts:
     def sync(tmp_path, tesla):
         config = make_config(tmp_path)
         report = InvoiceDownloader(config, tesla).download_invoices()
-        metas = (json.loads(p.read_text()) for p in sorted(config.invoice_path.glob("tesla_*.json")))
+        metas = (json.loads(p.read_text()) for p in sorted(storage.sidecars(config.invoice_path)))
         return report, {m["invoice_id"]: m["product"] for m in metas}
 
     def test_each_product_gets_its_label(self, tmp_path, products):

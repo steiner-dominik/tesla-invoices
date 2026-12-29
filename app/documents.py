@@ -38,8 +38,9 @@ _INTERNAL_PATTERNS = (
 # What a subscription is for, in emails and exports (the dashboard translates)
 PRODUCT_NAMES = {"connectivity": "Premium Connectivity", "fsd": "FSD / TAD"}
 
-# Identifies the car or the Tesla account and says nothing about the document.
-_PRIVATE_KEYS = {"vin", "din", "payoruid", "uid"}
+# Identifies the car, the Tesla account or a contract, and says nothing about the
+# document.
+_PRIVATE_KEYS = {"vin", "din", "payoruid", "uid", "subscriptionid"}
 
 
 def classify(text: str) -> str:
@@ -62,7 +63,7 @@ def note(meta: dict) -> str:
         return "reported by the car, no invoice" + (", energy estimated" if meta.get("energy_estimated") else "")
     if meta.get("without_invoice"):
         return "no invoice" if meta.get("total_cost") else "free, no invoice"
-    return ""
+    return f"credit used: {meta['credit']}" if meta.get("credit") else ""
 
 
 def product_name(meta: dict) -> str:
