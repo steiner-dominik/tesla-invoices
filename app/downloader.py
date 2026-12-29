@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 # Bump whenever the metadata/PDF-extraction logic changes: sidecar JSON files
 # with an older (or missing) meta_version are considered stale and re-derived
 # on the next sync or rescan.
-METADATA_VERSION = 6
+METADATA_VERSION = 7
 
 # Only real currency codes (the countries Tesla sells in): with "any three
 # capitals", "CAL 94304" in an address was read as an amount of 94,304 CAL.
@@ -37,7 +37,7 @@ _AMOUNT_RE = (
 )
 _TOTAL_WORDS_RE = (
     r"(?i:gesamtbetrag|total\s+amount|amount\s+due|total\s+due|grand\s+total"
-    r"|importe\s+total|montant\s+total|totaal|totale|total)"
+    r"|importe\s+total|montant\s+total|totaalbedrag|totaal|totale|total)"
 )
 # "kr" says nothing about which krone it is; the invoice's country does.
 _KRONE_COUNTRIES = (("NOK", r"norge|norway"), ("SEK", r"sverige|sweden"), ("DKK", r"danmark|denmark"))

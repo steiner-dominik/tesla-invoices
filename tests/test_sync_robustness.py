@@ -153,6 +153,19 @@ def test_idle_fees_and_minutes_stay_out_of_the_price_per_kwh():
         (["Total amount 99,00 kr", "Tesla Norway AS"], (99.0, "NOK")),
         (["Total amount 99,00 kr"], (0.0, "")),
         (["Gesamtbetrag (EUR) 9.99"], (9.99, "EUR")),
+        (["Totaal (EUR) 9.99"], (9.99, "EUR")),  # Dutch invoices until November 2024
+        (  # and since December 2024; neither the net amount nor the tax rate must win
+            [
+                "Omschrijving Prijs per eenheid (EUR) Aantal Btw (%) Totaal (EUR)",
+                "Premium Connectivity 8.26 1 21 8.26",
+                "Subtotaal 8.26",
+                "Totale belasting 1.73",
+                "Totaalbedrag (EUR) 9.99",
+                "Code Totaalbedrag (EUR) Btw (%) Totale belasting (EUR) Omschrijving",
+                "NLSR 8.26 21.00 1.73 Lokaal standaard btw-tarief",
+            ],
+            (9.99, "EUR"),
+        ),
         (["Total (EUR) 12 345"], (12.0, "EUR")),  # two numbers, not 12,345
         (["Total due: EUR 1.234,56"], (1234.56, "EUR")),
         (["Total EUR -9.99"], (-9.99, "EUR")),
