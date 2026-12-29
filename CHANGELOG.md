@@ -1,6 +1,8 @@
 <!-- https://developers.home-assistant.io/docs/apps/presentation#keeping-a-changelog -->
 ## 2026.12.9
 
+- Dutch subscription invoices since December 2024 show their price again (Tesla
+  changed the label of the total). Thanks to @Slijkhuis for the fix!
 - The Files tab has the raw data of subscription invoices, too, and of charges only
   the car reported.
 - Sessions paid with free Supercharging credit say so ("Credit", e.g. 150 km), also in
@@ -9,7 +11,7 @@
 - Sessions of another car make at a Supercharger show "Non-Tesla" instead of the name
   of your Tesla account.
 - There is nothing to do: the first start after the update runs one full sync in the
-  background, which adds all this to what is stored already.
+  background, which fills in missing prices and adds all this to what is stored already.
 
 ## 2026.12.8
 

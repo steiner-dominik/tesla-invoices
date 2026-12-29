@@ -37,7 +37,7 @@ _AMOUNT_RE = (
 )
 _TOTAL_WORDS_RE = (
     r"(?i:gesamtbetrag|total\s+amount|amount\s+due|total\s+due|grand\s+total"
-    r"|importe\s+total|montant\s+total|totaal|totale|total)"
+    r"|importe\s+total|montant\s+total|totaalbedrag|totaal|totale|total)"
 )
 # "kr" says nothing about which krone it is; the invoice's country does.
 _KRONE_COUNTRIES = (("NOK", r"norge|norway"), ("SEK", r"sverige|sweden"), ("DKK", r"danmark|denmark"))
