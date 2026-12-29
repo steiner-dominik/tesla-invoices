@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from app import api, deletions, documents, storage
+from app import api, deletions, documents, last_charge, storage
 from app.accounts import DEFAULT_ID, owner_of
 from app.api import TeslaAPIClient, TeslaAuthError
 from app.config import Config
@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 # Bump whenever the metadata/PDF-extraction logic changes: sidecar JSON files
 # with an older (or missing) meta_version are considered stale and re-derived
 # on the next sync or rescan.
-METADATA_VERSION = 6
+METADATA_VERSION = 7
 
 # Only real currency codes (the countries Tesla sells in): with "any three
 # capitals", "CAL 94304" in an address was read as an amount of 94,304 CAL.
@@ -113,6 +113,7 @@ class InvoiceDownloader:
         self.on_progress: Callable[[int, int], None] | None = None
         self._done = self._total = 0
         self._stored: dict[tuple, str] | None = None
+        self._bare: dict[Path, dict] | None = None
 
     def _owned_elsewhere(self, existing: dict) -> bool:
         """The first account to save an invoice keeps it: a car visible to two
@@ -168,7 +169,7 @@ class InvoiceDownloader:
         list raises, because then nothing else can work."""
         report = SyncReport()
         self._done = self._total = 0
-        self._stored = None
+        self._stored = self._bare = None
         since = min(months) - _SESSION_MARGIN if months else None
         month_set = self._month_set(months)
         date_str = (
@@ -265,6 +266,14 @@ class InvoiceDownloader:
                 lambda: charging(None, "", frozenset(checked_vins)),
             )
 
+            # Last, so that the sessions Tesla lists are known
+            for vin, vehicle in vehicles.items():
+                try:
+                    self._save_reported_charge(vehicle, vin, month_set)
+                except (OSError, storage.StorageError) as e:
+                    logger.error(f"Could not save the last charge a car reported: {redact_vin(e)}")
+                    report.failed_invoices += 1
+
         if report.failed_invoices or report.errors:
             logger.warning(
                 f"Invoice sync finished, but {report.failed_invoices} download(s) and {len(report.errors)} "
@@ -355,6 +364,7 @@ class InvoiceDownloader:
         invoice must not abort the sync for everything else."""
         failures = 0
         wanted: list[tuple[dict, dict, datetime]] = []
+        bare: list[tuple[dict, datetime]] = []
         for session in charging_sessions:
             try:
                 session_vin = session.get("vin")
@@ -374,7 +384,10 @@ class InvoiceDownloader:
                 session_dt = self._as_local(datetime.fromisoformat(session_date))
                 if not self._is_desired_date(session_dt, months):
                     continue
-                wanted.extend((session, invoice, session_dt) for invoice in session.get("invoices") or [])
+                invoices = session.get("invoices") or []
+                wanted.extend((session, invoice, session_dt) for invoice in invoices)
+                if not invoices:
+                    bare.append((session, session_dt))
             except Exception as e:
                 logger.error(f"Failed to process charging session {session.get('chargeSessionId')}: {e}")
                 failures += 1
@@ -390,7 +403,155 @@ class InvoiceDownloader:
                 )
                 failures += 1
             self._progress(done=1)
+        for session, session_dt in bare:
+            try:
+                self._save_session_without_invoice(session, session_dt, vin, vehicle_name)
+            except Exception as e:
+                logger.error(f"Failed to save charging session {session.get('chargeSessionId')}: {e}")
+                failures += 1
         return failures
+
+    # ---------- sessions without an invoice ----------
+
+    def _bare_sidecars(self) -> dict[Path, dict]:
+        """The stored sessions without an invoice; read once per sync."""
+        if self._bare is None:
+            metas = {p: storage.read_json_cached(p) for p in storage.sidecars(self.config.invoice_path)}
+            self._bare = {p: m for p, m in metas.items() if m.get("without_invoice")}
+        return self._bare
+
+    def _blocked(self) -> list[dict]:
+        """The metadata of what the user deleted for good."""
+        directory = self.config.invoice_path
+        return [m for m in deletions.metadata(directory) if deletions.is_blocked(directory, m.get("filename") or "")]
+
+    def _write_bare(self, name: str, metadata: dict) -> None:
+        path = self.config.invoice_path / Path(name).with_suffix(".json").name
+        self._write_metadata(path, metadata)
+        self._bare_sidecars()[path] = storage.read_json(path)
+        deletions.forget(self.config.invoice_path, name)
+
+    def _replace_bare(self, keep: Path, metadata: dict) -> None:
+        """``keep`` has just been written with ``metadata``, which is more than
+        what is known about the same session without its invoice."""
+        for path, bare in list(self._bare_sidecars().items()):
+            if path == keep or bare.get("vin") != metadata["vin"]:
+                continue
+            reported = last_charge.from_metadata(bare)
+            same_id = bare.get("charge_session_id") and bare["charge_session_id"] == metadata["charge_session_id"]
+            if same_id or (reported and last_charge.is_same(reported, metadata)):
+                path.unlink(missing_ok=True)
+                storage.raw_path(path.with_suffix(".pdf")).unlink(missing_ok=True)
+                del self._bare_sidecars()[path]
+                logger.info("Replaced a charging session without an invoice by what Tesla lists now")
+
+    def _save_session_without_invoice(
+        self, session: dict, session_dt: datetime, vin: str | None, vehicle_name: str
+    ) -> None:
+        """A free session, or one whose invoice is still to come: that then
+        takes this entry's place."""
+        session_id = str(session.get("chargeSessionId") or "")
+        figures = self._charging_fee_metadata(session)
+        ended = session.get("chargeStopDateTime") or session.get("unlatchDateTime")
+        if not session_id or not ended or not session.get("fees"):
+            return  # still going on, or nothing known about it yet
+        if not any(figures.get(k) for k in ("total_cost", "energy_kwh", "charging_minutes")):
+            return  # plugged in, but nothing charged
+        directory = self.config.invoice_path
+        stored = [storage.read_json_cached(p) for p in storage.sidecars(directory)]
+        same = [m for m in stored if m.get("charge_session_id") == session_id]
+        if any(not m.get("without_invoice") for m in same) or any(
+            m.get("charge_session_id") == session_id for m in self._blocked()
+        ):
+            return  # its invoice is here (Tesla may stop listing one), or not wanted
+        country = session.get("countryCode") or "UN"
+        safe_id = re.sub(r"[^A-Za-z0-9-]", "", session_id)
+        existing = same[0] if same else {}
+        # An existing one may be under another date, if the time zone changed
+        owner, day = self._owner(session, vin), session_dt.strftime("%Y-%m-%d")
+        name = existing.get("filename") or f"tesla_charging_invoice_{owner}_{day}_{country}_{safe_id}.pdf"
+        if self._owned_elsewhere(existing):
+            return
+        metadata = {
+            **self._ownership(existing),
+            **self._session_metadata(session, session_dt, vin, vehicle_name, name, country),
+            "without_invoice": documents.NO_INVOICE,
+        }
+        self._write_bare(name, metadata)
+        self._save_raw(directory / name, session, {})
+        self._replace_bare((directory / name).with_suffix(".json"), metadata)
+
+    def _save_reported_charge(self, vehicle: dict, vin: str, months: set[tuple[int, int]] | None) -> None:
+        """What the car says about its last paid charge, unless Tesla lists
+        that session anyway."""
+        charge = last_charge.read(vehicle)
+        if not charge:
+            return
+        local = self._as_local(charge.time)
+        if not self._is_desired_date(local, months):
+            return
+
+        def same(meta: dict) -> bool:
+            return meta.get("type") == "charging" and meta.get("vin") == vin and last_charge.is_same(charge, meta)
+
+        if any(map(same, self._blocked())):
+            return
+        stored = filter(same, map(storage.read_json_cached, storage.sidecars(self.config.invoice_path)))
+        existing: dict = {}
+        for meta in stored:
+            if meta.get("without_invoice") != documents.REPORTED_BY_CAR:
+                return
+            existing = meta
+        if self._owned_elsewhere(existing):
+            return
+        name = existing.get("filename") or (
+            f"tesla_charging_invoice_{vin}_{local.strftime('%Y-%m-%d')}_reported_{int(charge.time.timestamp())}.pdf"
+        )
+        if not existing:
+            logger.info("Saving the last charge the car reports; Tesla lists no session for it")
+        self._write_bare(name, {
+            **self._ownership(existing),
+            "type": "charging",
+            "meta_version": METADATA_VERSION,
+            "vin": vin,
+            "vehicle_name": vehicle.get("display_name") or "",
+            "date": local.isoformat(),
+            "filename": name,
+            "country": "",
+            "site_name": "",
+            "charge_session_id": "",
+            "energy_kwh": charge.energy_kwh,
+            "energy_estimated": bool(charge.energy_kwh),
+            "price_per_kwh": charge.price_per_kwh,
+            "charging_cost": charge.cost,
+            "charging_minutes": 0,
+            "total_cost": charge.cost,
+            "currency": charge.currency,
+            "without_invoice": documents.REPORTED_BY_CAR,
+        })
+
+    @staticmethod
+    def _owner(session: dict, vin: str | None) -> str:
+        """Sessions on other networks have no vehicle; their operator takes
+        the VIN's place in the file name (e.g. ..._IONITY_2026-09-08_...)."""
+        return vin or re.sub(r"[^A-Z0-9]", "", (session.get("operator") or "").upper()) or "EXTERNAL"
+
+    def _session_metadata(
+        self, session: dict, session_dt: datetime, vin: str | None, vehicle_name: str, name: str, country: str
+    ) -> dict:
+        return {
+            "type": "charging",
+            "meta_version": METADATA_VERSION,
+            "vin": vin or "",
+            "vehicle_name": vehicle_name,
+            "date": session_dt.isoformat(),
+            "charge_start": session.get("chargeStartDateTime") or "",
+            "filename": name,
+            "country": country,
+            **self._charging_fee_metadata(session),
+            "site_name": session.get("siteLocationName", ""),
+            "charge_session_id": str(session.get("chargeSessionId") or ""),
+        }
 
     def _save_one_charging_invoice(
         self, session: dict, invoice: dict, session_dt: datetime, vin: str | None, vehicle_name: str
@@ -403,9 +564,7 @@ class InvoiceDownloader:
         filename = Path(tesla_name).with_suffix(".pdf").name if tesla_name else f"{invoice_id}.pdf"
         country_code = session.get("countryCode", "UN")
 
-        # Sessions on other networks have no vehicle; their operator takes
-        # the VIN's place in the file name (e.g. ..._IONITY_2026-09-08_...).
-        owner = vin or re.sub(r"[^A-Z0-9]", "", (session.get("operator") or "").upper()) or "EXTERNAL"
+        owner = self._owner(session, vin)
         base_name = f"tesla_charging_invoice_{owner}_{session_dt.strftime('%Y-%m-%d')}_{country_code}_{filename}"
         local_pdf_path = self.config.invoice_path / base_name
         local_json_path = local_pdf_path.with_suffix(".json")
@@ -437,19 +596,11 @@ class InvoiceDownloader:
         metadata = {
             **self._ownership(existing_meta),
             **({} if existing_meta else deletions.email_state(self.config.invoice_path, base_name)),
-            "type": "charging",
-            "meta_version": METADATA_VERSION,
-            "vin": vin or "",
-            "vehicle_name": vehicle_name,
-            "date": session_dt.isoformat(),
-            "filename": base_name,
-            "country": country_code,
-            **self._charging_fee_metadata(session),
-            "site_name": session.get("siteLocationName", ""),
-            "charge_session_id": session_id,
+            **self._session_metadata(session, session_dt, vin, vehicle_name, base_name, country_code),
         }
         self._write_metadata(local_json_path, metadata)
         self._save_raw(local_pdf_path, session, invoice)
+        self._replace_bare(local_json_path, metadata)
 
         if local_pdf_path.exists():
             logger.debug(f"Invoice {filename} already saved")

@@ -16,6 +16,13 @@ from typing import Any
 INVOICE = "invoice"
 INTERNAL = "internal"
 
+# "without_invoice" in the metadata of a charging session that has no PDF
+# because Tesla has none for it (yet), and where the session is from:
+# Tesla's charging history (free sessions, or the invoice is still to come),
+NO_INVOICE = "history"
+# or only the car, because someone else pays. See last_charge.py.
+REPORTED_BY_CAR = "car"
+
 # (marks an internal document, marks a real invoice) per language. A PDF is
 # internal only if the first matches and the second does not: an invoice may
 # mention an internal document, and mistaking an invoice for one would keep it
@@ -47,6 +54,15 @@ def classify(text: str) -> str:
 
 def is_internal(meta: dict) -> bool:
     return meta.get("document_type") == INTERNAL
+
+
+def note(meta: dict) -> str:
+    """For exports: why a charging session has no invoice."""
+    if meta.get("without_invoice") == REPORTED_BY_CAR:
+        return "reported by the car, no invoice" + (", energy estimated" if meta.get("energy_estimated") else "")
+    if meta.get("without_invoice"):
+        return "no invoice" if meta.get("total_cost") else "free, no invoice"
+    return ""
 
 
 def product_name(meta: dict) -> str:

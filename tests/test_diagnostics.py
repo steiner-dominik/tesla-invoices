@@ -2,13 +2,14 @@ import json
 import logging
 import threading
 import time
+from datetime import UTC, datetime
 
 import pytest
 
 from app import deletions, diagnostics
 from app.api import ProbeResult, TeslaAPIClient, TokenManager
 
-from .helpers import make_config, make_jwt, make_pdf
+from .helpers import cached_data, make_config, make_jwt, make_pdf
 
 VIN = "XP7YGCEL9RB123456"
 # Everything private in the answers below; none of it may reach a report
@@ -179,6 +180,38 @@ def test_charging_check_explains_what_is_missing(tmp_path):
     tesla.probe = lambda url, **k: probe(url, **k) if k.get("json_data", {}).get("variables", {}).get(
         "pageNumber") != 2 else ProbeResult(error="ReadTimeout")
     assert "stopped at page 2: ReadTimeout; the numbers below are incomplete" in run("charging", tmp_path, tesla)
+
+
+def test_last_charge_check(tmp_path):
+    now = datetime.now(UTC).replace(microsecond=0)
+    tesla = FakeTesla()
+    answers = {"car": {"vin": VIN, "cached_data": cached_data(4711.99, "HUF", now, 155)}, "history": []}
+    asked = []
+
+    def probe(url, **_):
+        asked.append(url.rpartition("/")[2])
+        if "graphql" in url:
+            return json_answer({"data": {"me": {"charging": {"historyV2": {"data": answers["history"]}}}}})
+        return json_answer({"response": [{"energy_site_id": 1}, answers["car"]]})
+
+    tesla.probe = probe
+    report = run("last_charge", tmp_path, tesla)
+    assert "- last paid charge: found, currency HUF, with a price per kWh\n" in report
+    assert "which every sync covers: yes" in report and "newest page has this charge: no\n- stored: no" in report
+    assert "undocumented charging fields: 183 float, 184 bytes, 185 float, 190 bytes" in report
+    assert asked == ["products?orders=1", "graphql"]  # nothing that wakes the car
+    assert not [p for p in (*PRIVATE, answers["car"]["cached_data"]) if p in report]
+
+    answers["history"] = [{**SESSION, "chargeStartDateTime": now.isoformat()}]
+    meta = {"type": "charging", "vin": VIN, "date": now.isoformat(), "without_invoice": "car"}
+    (make_config(tmp_path).invoice_path / "x.json").write_text(json.dumps(meta))
+    report = run("last_charge", tmp_path, tesla)
+    assert "newest page has this charge: yes\n- stored: as reported by the car" in report
+
+    for data in (None, "", "!", 5):
+        answers["car"] = {"vin": VIN, "cached_data": data}
+        report = run("last_charge", tmp_path, tesla)
+        assert "last paid charge: none found" in report and "The check stopped" not in report
 
 
 def test_connection_check(tmp_path):
