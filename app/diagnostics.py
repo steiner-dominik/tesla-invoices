@@ -17,12 +17,12 @@ import time
 import traceback
 from collections import Counter
 from collections.abc import Callable, Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from app import deletions, documents, storage
+from app import deletions, documents, last_charge, storage
 from app.api import (
     CHARGING_HISTORY_MAX_PAGES,
     OPTION_CODE_SUBSCRIPTION,
@@ -400,6 +400,56 @@ def check_charging(report: Report) -> None:
         _compare_with_stored(report, _whole_history(report, client, newest))
 
 
+def check_last_charge(report: Report) -> None:
+    """Whether the car reports what its last paid charge cost (last_charge.py),
+    and why the app shows it or not."""
+    recent = {(d.year, d.month) for d in _this_and_last_month()}
+    stored = [storage.read_json(p) for p in storage.sidecars(report.config.invoice_path)]
+    for _, client, vin in report.cars():
+        result = report.ask(client, PRODUCTS_URL)
+        products = result.body.get("response") if isinstance(result.body, dict) else None
+        cars = [p for p in products if isinstance(p, dict)] if isinstance(products, list) else []
+        car = next((p for p in cars if p.get("vin") == vin), {})
+        data = car.get("cached_data")
+        size = f"{len(data)} characters" if isinstance(data, str) and data else _kind(data)
+        report.add(f"- car list: {result.summary()}, state of the car: {size}")
+        report.add(f"- undocumented charging fields: {', '.join(last_charge.undocumented_fields(car)) or 'none'}")
+        charge = last_charge.read(car)
+        if not charge:
+            report.add("- last paid charge: none found, or one that is still going on")
+            continue
+        price = "with" if charge.price_per_kwh else "without"
+        free = ", free" if not charge.cost else ""
+        report.add(f"- last paid charge: found, currency {charge.currency}, {price} a price per kWh{free}")
+        local = charge.time.astimezone()
+        in_window = "yes" if (local.year, local.month) in recent else "no, only a full sync saves it"
+        report.add(f"- this or last month, which every sync covers: {in_window}")
+
+        result = report.ask(client, **client.history_request(vin, page=1))
+        sessions = _records(dig(result.body, "data", "me", "charging", "historyV2"))
+        listed = any(last_charge.is_same(charge, _as_metadata(s)) for s in sessions)
+        report.add(f"- charging history: {result.summary()}, newest page has this charge: {'yes' if listed else 'no'}")
+        kinds = sorted({
+            {documents.REPORTED_BY_CAR: "as reported by the car", documents.NO_INVOICE: "without an invoice"}.get(
+                m.get("without_invoice") or "", "with its invoice")
+            for m in stored if m.get("type") == "charging" and m.get("vin") == vin and last_charge.is_same(charge, m)
+        })
+        report.add(f"- stored: {', '.join(kinds) or 'no'}")
+
+
+def _this_and_last_month() -> list[datetime]:
+    now = datetime.now().astimezone()
+    return [now, now.replace(day=1) - timedelta(days=1)]
+
+
+def _as_metadata(session: dict) -> dict:
+    end = session.get("unlatchDateTime") or session.get("chargeStopDateTime") or session.get("chargeStartDateTime")
+    return {
+        **InvoiceDownloader._charging_fee_metadata(session),
+        "date": end, "charge_start": session.get("chargeStartDateTime"),
+    }
+
+
 def check_connection(report: Report) -> None:
     """Whether the login works, and what Tesla returns about the account."""
     for number, client in enumerate(report.clients, 1):
@@ -433,7 +483,9 @@ def check_stored(report: Report) -> None:
     report.add()
     report.add(f"- {len(pdfs)} PDF(s), {len(metas)} with data")
     report.add(f"- unreadable data files: {len(found) - len(metas)}")
-    report.add(f"- PDFs without data: {len(pdfs - with_data)}, data without a PDF: {len(with_data - pdfs)}")
+    bare = {p.with_suffix(".pdf").name for p, m in metas if m.get("without_invoice")}
+    report.add(f"- PDFs without data: {len(pdfs - with_data)}, data without a PDF: {len(with_data - pdfs - bare)}")
+    report.add(f"- charging sessions Tesla has no invoice for: {len(bare)}")
 
     def count(title: str, value: Callable[[dict], Any], group: list[dict]) -> None:
         def label(meta: dict) -> str:
@@ -476,6 +528,7 @@ def check_stored(report: Report) -> None:
 CHECKS: dict[str, Callable[[Report], None]] = {
     "subscriptions": check_subscriptions,
     "charging": check_charging,
+    "last_charge": check_last_charge,
     "connection": check_connection,
     "stored": check_stored,
 }

@@ -1044,7 +1044,7 @@ def test_csv_names_the_subscription(client):
     }.items():
         (server.config.invoice_path / f"{name}.json").write_text(jsonlib.dumps({**meta, "filename": name}))
     rows = csv.DictReader(io.StringIO(client.get("/api/export.csv").text))
-    assert rows.fieldnames[-1] == "product"
+    assert rows.fieldnames[-2:] == ["product", "note"]
     assert {r["filename"]: r["product"] for r in rows} == {"a": "FSD / TAD", "b": "Premium Connectivity", "c": ""}
 
 

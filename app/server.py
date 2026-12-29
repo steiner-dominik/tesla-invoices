@@ -617,14 +617,15 @@ def _collect_analytics() -> dict[str, Any]:
 
     data.sort(key=lambda x: x.get("date", ""), reverse=True)
 
-    primary_currency = entities.main_currency(cost_by_currency, config.default_currency) if cost_by_currency else ""
+    main_costs = entities.main_currency_costs(meta for _, meta in metas)
+    primary_currency = entities.main_currency(main_costs, config.default_currency) if cost_by_currency else ""
     accounts = _account_states()
     summary = {
         "cost_by_currency": {c: round(v, 2) for c, v in sorted(cost_by_currency.items())},
         "primary_currency": primary_currency,
         "total_kwh": round(total_kwh, 2),
         "vehicles": sorted(v for v in vehicles if v),
-        "invoice_count": sum(not documents.is_internal(m) for m in data),
+        "invoice_count": sum(not documents.is_internal(m) and not m.get("without_invoice") for m in data),
         # Manual sending only needs mailserver+from, not the auto-export switch
         "email_configured": emailer.is_configured,
         # Pre-populates the recipient prompt of the manual Email button
@@ -1124,12 +1125,17 @@ async def invoice_fees(filename: str) -> dict[str, Any]:
 @app.delete("/api/files/{filename}")
 async def delete_file(filename: str, block: bool = False) -> dict[str, Any]:
     """Delete a single stored file (PDF or metadata sidecar). A deleted PDF
-    is re-downloaded on the next sync that covers it, unless ``block=true``."""
+    is re-downloaded on the next sync that covers it, unless ``block=true``.
+    So is a charging session without an invoice, whose metadata is all there is."""
     file_path = _resolve_invoice_file(filename, (".pdf", ".json"))
     if file_path.suffix == ".pdf":
         # First: if this fails, nothing is deleted
         meta = storage.read_json(file_path.with_suffix(".json")) or metadata_from_filename(file_path.name)
         await asyncio.to_thread(deletions.remember, config.invoice_path, file_path.name, meta, block)
+    elif (meta := storage.read_json(file_path)).get("without_invoice"):
+        name = file_path.with_suffix(".pdf").name
+        await asyncio.to_thread(deletions.remember, config.invoice_path, name, meta, block)
+        storage.raw_path(file_path.with_suffix(".pdf")).unlink(missing_ok=True)
     file_path.unlink()
     # Deleting a PDF removes its sidecar too — an orphan sidecar would keep a
     # ghost row in the dashboard and CSV with no file behind it.
@@ -1357,6 +1363,7 @@ def _build_csv(style: CsvStyle = CsvStyle.PLAIN, only: set[str] | None = None) -
         "document_type",
         "charging_minutes",
         "product",
+        "note",
     ]
     # Unreadable/corrupt sidecars come back empty (already logged)
     metas = [m for m in map(storage.read_json_cached, storage.sidecars(config.invoice_path)) if m]
@@ -1367,6 +1374,7 @@ def _build_csv(style: CsvStyle = CsvStyle.PLAIN, only: set[str] | None = None) -
             continue
         row = {field: _csv_safe(meta.get(field, "")) for field in fields}
         row["product"] = documents.product_name(meta)
+        row["note"] = documents.note(meta)
         if meta.get("filename") in repeated:
             # Summing the columns must not count a charging session twice
             row["energy_kwh"] = row["total_cost"] = row["charging_minutes"] = ""

@@ -206,6 +206,21 @@ function isInternal(item) {
     return item.document_type === 'internal';
 }
 
+// Neither an internal document nor a session without an invoice
+function isInvoice(item) {
+    return !isInternal(item) && !item.without_invoice;
+}
+
+// "2 invoices · 1 without an invoice"
+function countText(items) {
+    const count = items.filter(isInvoice).length;
+    const bare = items.filter((item) => item.without_invoice).length;
+    return [
+        ...(count || !bare ? [t(count === 1 ? 'list_count_one' : 'list_count', { n: count })] : []),
+        ...(bare ? [t('list_count_bare', { n: bare })] : []),
+    ].join(' · ');
+}
+
 // What a subscription is for. Invoices from before this was stored can only
 // be Premium Connectivity, the one subscription the app fetched then.
 const product = (item) => item.type === 'subscription' ? item.product || 'connectivity' : '';
@@ -286,6 +301,15 @@ function emailStatus(item) {
     return summary.email_export_enabled ? 'waiting' : '';
 }
 
+// A charging session Tesla has no invoice for, or only the car knows about
+// because someone else pays: [label, explanation]. The PDF of every other one
+// should be there.
+function missingPdf(item) {
+    if (item.without_invoice === 'car') return [t('no_invoice'), t('reported_by_car')];
+    if (!item.without_invoice) return [t('pdf_missing'), t('pdf_missing_hint')];
+    return item.total_cost ? [t('no_invoice'), t('no_invoice_hint')] : [t('free_charge'), t('free_charge_hint')];
+}
+
 // Per-line effective price per kWh (own currency); null when not applicable.
 // Idle and parking fees are left out; invoices saved before those were kept
 // apart only know the total.
@@ -293,7 +317,7 @@ function pricePerKwh(item) {
     const kwh = item.energy_kwh || 0;
     const cost = item.charging_cost ?? item.total_cost ?? 0;
     if (item.type !== 'charging' || kwh <= 0 || cost <= 0) return null;
-    return cost / kwh;
+    return item.price_per_kwh || cost / kwh;
 }
 
 // All timestamps are shown as "YYYY-MM-DD HH:MM TZ" (24h clock) in
@@ -337,7 +361,8 @@ function filteredData(anyYear = false) {
         if (filters.email && emailStatus(item) !== filters.email) return false;
         if (q) {
             const haystack = [rowLocation(item), item.description, productName(item), rowVehicle(item), item.type,
-                item.filename, item.date, isInternal(item) ? t('doc_internal') : ''].join(' ').toLowerCase();
+                item.filename, item.date, isInternal(item) ? t('doc_internal') : '',
+                item.without_invoice ? missingPdf(item)[0] : ''].join(' ').toLowerCase();
             if (!haystack.includes(q)) return false;
         }
         return true;
@@ -450,7 +475,7 @@ function renderCards(data) {
         vehicles.add(item.vehicle_name || item.vin); // real cars only, not the account fallback
     }
 
-    document.getElementById('stat-count').textContent = data.filter((item) => !isInternal(item)).length;
+    document.getElementById('stat-count').textContent = data.filter(isInvoice).length;
     document.getElementById('stat-kwh').textContent = fmtNumber(kwh, { maximumFractionDigits: 1 }) + ' kWh';
     const minutes = minutesOf(data);
     document.getElementById('stat-kwh-note').textContent = minutes ? t('minutes_note', { time: fmtMinutes(minutes) }) : '';
@@ -463,7 +488,7 @@ function renderCards(data) {
     document.getElementById('stat-cost-note').textContent = note;
     // The same figures as one line above the list
     document.getElementById('list-summary').textContent = [
-        t('list_count', { n: document.getElementById('stat-count').textContent }),
+        countText(data),
         usageText(data) || '0 kWh',
         (total + ' ' + note).trim(),
     ].join(' · ');
@@ -660,10 +685,9 @@ function monthRow(key, items) {
     title.textContent = name;
     const totals = document.createElement('span');
     totals.className = 'group-totals';
-    const count = items.filter((item) => !isInternal(item)).length;
     const usage = usageText(items);
     totals.textContent = [
-        t(count === 1 ? 'list_count_one' : 'list_count', { n: count }),
+        countText(items),
         ...(usage ? [usage] : []),
         costText(items),
     ].join(' · ');
@@ -767,10 +791,11 @@ function renderTable(data) {
 
         const rate = pricePerKwh(item);
         const byTime = isCharging && !item.energy_kwh && item.charging_minutes;
-        const kwh = isCharging && item.energy_kwh ? fmtMoney(item.energy_kwh)
+        const kwh = isCharging && item.energy_kwh ? (item.energy_estimated ? '≈ ' : '') + fmtMoney(item.energy_kwh)
             : byTime ? fmtMinutes(item.charging_minutes) : '-';
         const energyTd = cell(kwh, 'num' + (kwh === '-' ? ' empty' : byTime ? ' by-time' : ''), t('th_energy'));
         if (byTime) energyTd.title = t('billed_by_time');
+        if (item.energy_estimated) energyTd.title = t('energy_estimated');
         tr.appendChild(energyTd);
         tr.appendChild(cell(fmtCost(item), 'num cost', t('th_cost')));
         tr.appendChild(cell(rate !== null ? fmtMoney(rate) + ' ' + (item.currency || '') : '-',
@@ -787,7 +812,7 @@ function renderTable(data) {
         const actions = document.createElement('div');
         actions.className = 'row-actions';
         if (item.pdf_missing) {
-            actions.appendChild(badge('internal', t('pdf_missing'), t('pdf_missing_hint')));
+            actions.appendChild(badge('internal', ...missingPdf(item)));
         } else if (item.filename && item.filename.toLowerCase().endsWith('.pdf')) {
             const dl = iconAction('a', 'download', t('action_download'));
             dl.href = API_DOWNLOAD + encodeURIComponent(item.filename);
@@ -892,7 +917,7 @@ function showModal() {
 function openPdf(filename) {
     openItem = null;
     const modal = document.getElementById('pdf-modal');
-    modal.classList.remove('with-details', 'pdf-only', 'text-only');
+    modal.classList.remove('with-details', 'pdf-only', 'text-only', 'no-pdf');
     document.getElementById('pdf-modal-title').textContent = filename;
     document.getElementById('pdf-modal-dl').href = API_DOWNLOAD + encodeURIComponent(filename);
     document.getElementById('pdf-modal-dl').hidden = false;
@@ -919,6 +944,7 @@ function openInvoice(item) {
     const modal = document.getElementById('pdf-modal');
     modal.classList.add('with-details');
     modal.classList.remove('pdf-only', 'text-only');
+    modal.classList.toggle('no-pdf', !!item.without_invoice);
     document.getElementById('pdf-modal-title').textContent = rowLocation(item) || t('type_' + item.type);
     const dl = document.getElementById('pdf-modal-dl');
     dl.hidden = !!item.pdf_missing;
@@ -961,7 +987,9 @@ function renderDetails(item, fees) {
     add('VIN', item.vin);
     if (accounts().length > 1) add(t('account_title'), accountName(rowAccount(item)));
     add(t('th_location'), [rowLocation(item), item.site_name ? item.country : ''].filter(Boolean).join(' · '));
-    if (item.type === 'charging' && item.energy_kwh) add(t('details_energy'), fmtMoney(item.energy_kwh) + ' kWh');
+    if (item.type === 'charging' && item.energy_kwh) {
+        add(t('details_energy'), (item.energy_estimated ? '≈ ' : '') + fmtMoney(item.energy_kwh) + ' kWh');
+    }
     if (item.charging_minutes) add(t('details_duration'), fmtMinutes(item.charging_minutes));
     if (rate !== null) add(t('th_perkwh'), fmtMoney(rate) + ' ' + currency);
     add(t('th_cost'), fmtCost(item));
@@ -1000,9 +1028,10 @@ function renderDetails(item, fees) {
     const notes = [
         ...(item.charging_minutes && !item.energy_kwh ? [t('billed_by_time')] : []),
         ...(item.counted_elsewhere ? [t('counted_elsewhere')] : []),
-        ...(item.pdf_missing ? [t('pdf_missing') + ': ' + t('pdf_missing_hint')] : []),
+        ...(item.pdf_missing ? [missingPdf(item).join(': ')] : []),
+        ...(item.energy_estimated ? [t('energy_estimated')] : []),
         ...(status === 'skipped' || status === 'waiting' ? [t(sentTo.length ? 'details_backlog' : 'email_status_' + status)] : []),
-        item.filename,
+        ...(item.without_invoice ? [] : [item.filename]),
     ];
     for (const text of notes) {
         const p = document.createElement('p');
@@ -1530,7 +1559,8 @@ function groupFiles(files) {
         const item = invoices.get(group.stem);
         const type = item ? item.type : (/^tesla_(charging|subscription)_/.exec(group.stem) || [])[1];
         group.title = (item && rowLocation(item)) || (type ? t('type_' + type) : t('files_other'));
-        group.status = group.files.other ? 'other' : !group.files.pdf ? 'no-pdf' : !group.files.json ? 'no-data' : 'complete';
+        group.item = item;
+        group.status = group.files.other ? 'other' : item && item.without_invoice ? 'complete' : !group.files.pdf ? 'no-pdf' : !group.files.json ? 'no-data' : 'complete';
     }
     return [...groups.values()].sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
 }
@@ -1600,7 +1630,7 @@ function renderFiles() {
                 chip.addEventListener('click', () => (kind === 'pdf' ? openPdf(file.name) : openText(file)));
                 chips.append(chip, ' ');
             } else if (kind === 'pdf' && !group.files.other) {
-                chips.append(badge('internal', t('pdf_missing'), t('pdf_missing_hint')), ' ');
+                chips.append(badge('internal', ...missingPdf(group.item || {})), ' ');
             }
         }
 
@@ -1635,7 +1665,7 @@ async function openText(file) {
     openItem = null;
     openFile = file;
     const modal = document.getElementById('pdf-modal');
-    modal.classList.remove('with-details', 'pdf-only');
+    modal.classList.remove('with-details', 'pdf-only', 'no-pdf');
     modal.classList.add('text-only');
     document.getElementById('pdf-modal-title').textContent = file.name;
     const dl = document.getElementById('pdf-modal-dl');
@@ -1894,15 +1924,19 @@ async function copyText(text, within) {
 
 async function deleteFile(filename) {
     const name = filename.toLowerCase();
+    // All there is of a session without an invoice is its data file
+    const session = allData.some((item) => item.without_invoice && item.filename === filename.replace(/\.json$/, '.pdf'));
     let message = t('dlg_delete_pdf', { file: filename });
     if (name.endsWith('.raw.json')) message = t('dlg_delete_raw', { file: filename });
+    else if (session) message = t('dlg_delete_session', { file: filename });
     else if (name.endsWith('.json')) message = t('dlg_delete_json', { file: filename });
     const result = await showDialog({
         title: t('dlg_delete_title'),
         message,
         okLabel: t('action_delete'),
         danger: true,
-        checkbox: name.endsWith('.pdf') ? { label: t('dlg_delete_block'), checked: false } : null,
+        checkbox: name.endsWith('.pdf') || session
+            ? { label: t(session ? 'dlg_block_session' : 'dlg_delete_block'), checked: false } : null,
     });
     if (result === null) return false; // cancelled
     try {

@@ -53,6 +53,41 @@ def _totals(metas: Iterable[dict]) -> tuple[dict[str, float], float, int]:
     return costs, energy, sessions
 
 
+def main_currency_costs(metas: Iterable[dict]) -> dict[str, float]:
+    """What to choose the main currency from. One charge abroad that only the
+    car reported, say 5,000 HUF, must not outweigh all invoices in EUR and
+    change the sensor's unit; it only counts if there is nothing else."""
+    metas = list(metas)
+    return _totals(m for m in metas if not m.get("without_invoice"))[0] or _totals(metas)[0]
+
+
+def _last_charge(metas: Iterable[dict], unit: str) -> dict[str, Any] | None:
+    """The newest charging session, with or without an invoice."""
+    sessions = [
+        (when, meta) for meta in metas
+        if meta.get("type") == "charging" and not documents.is_internal(meta)
+        and (when := documents.instant(meta.get("date")))
+    ]
+    if not sessions:
+        return None
+    _, meta = max(sessions, key=lambda s: s[0])
+    attributes = {
+        "friendly_name": "Tesla Invoices last charge cost",
+        "icon": "mdi:ev-station",
+        "date": meta["date"],
+        "vehicle": meta.get("vehicle_name") or meta.get("vin") or "",
+        "location": meta.get("site_name") or "",
+        "energy_kwh": round(_number(meta.get("energy_kwh")), 2),
+        "energy_estimated": bool(meta.get("energy_estimated")),
+        "reported_by_car": meta.get("without_invoice") == documents.REPORTED_BY_CAR,
+        "has_invoice": not meta.get("without_invoice"),
+    }
+    # No state class: every charge may be in another currency
+    if currency := meta.get("currency") or unit:
+        attributes |= {"device_class": "monetary", "unit_of_measurement": currency}
+    return {"state": str(round(_number(meta.get("total_cost")), 2)), "attributes": attributes}
+
+
 def _login_text(account: dict[str, Any]) -> str:
     if not account["connected"]:
         return "not connected"
@@ -67,7 +102,7 @@ def build(
     costs, energy, sessions = _totals(m for m in metas if str(m.get("date") or "").startswith(month))
     # From all invoices: a unit that changed with the month's charging stops
     # would break the sensor's history and statistics.
-    unit = main_currency(_totals(metas)[0], currency)
+    unit = main_currency(main_currency_costs(metas), currency)
     month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0).isoformat()
     connected = [a for a in accounts if a["connected"]]
     logged_in = bool(connected) and not any(a["needs_login"] for a in connected)
@@ -81,7 +116,9 @@ def build(
     }
     if unit:
         cost_attributes |= {"device_class": "monetary", "unit_of_measurement": unit}
+    last_charge = _last_charge(metas, unit)
     return {
+        **({f"sensor.{prefix}_last_charge_cost": last_charge} if last_charge else {}),
         f"sensor.{prefix}_cost_this_month": {
             "state": str(round(costs.get(unit, 0.0), 2)), "attributes": cost_attributes,
         },

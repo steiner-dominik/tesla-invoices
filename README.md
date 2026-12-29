@@ -47,7 +47,8 @@ Runs anywhere Docker runs — or as a
 - **Analytics dashboard** — totals, monthly kWh/cost charts, a comparison with the year
   before, cost per location, average price per kWh, heatmaps of when you charge, and
   filtering, search, and sorting across your whole fleet.
-- **Home Assistant sensors** — cost and energy of this month, last sync and login state
+- **Home Assistant sensors** — cost and energy of this month, cost of the last charge, last
+  sync and login state
   (Home Assistant app only).
 - **Built-in PDF viewer** — view any invoice right in the dashboard, next to its figures,
   Tesla's individual fees and who it was emailed to.
@@ -64,6 +65,10 @@ Runs anywhere Docker runs — or as a
   failing, you get a Home Assistant notification or (standalone, optional) an email.
 - **Knows former cars** — sessions of a car that is no longer in your account (sold,
   lease returned) are downloaded too, as far as Tesla still lists them.
+- **Charging someone else pays for** — if your company gets the invoices, Tesla does not
+  list the sessions in your account. The app then saves what the car reports about its last
+  paid charge (date, cost, price per kWh), and adds the next one after every charging stop.
+  It also lists free sessions. If an invoice appears later, it replaces the entry.
 - **Multi-currency aware** — costs are grouped per currency (never blindly converted),
   with credit notes correctly reducing your totals.
 - **English & German** — the dashboard follows the Home Assistant language (or the
@@ -205,7 +210,7 @@ The dashboard is a thin client over a small REST API you can use directly:
 | `POST /api/email/test` | Send a test message (JSON body `{"to": "…"}` optional) |
 | `POST /api/email/send-skipped` | Email all skipped invoices as a combined, batched export: to `{"to": "…"}`, or without it each account's to its recipient |
 | `GET /api/files`, `GET /api/files/{filename}/preview` | List stored files; the text of one of them, or the page width of a PDF (Files tab) |
-| `DELETE /api/files/{filename}?block=true` | Delete one stored PDF (its metadata and raw data files are deleted too); `block` keeps later syncs from downloading it again |
+| `DELETE /api/files/{filename}?block=true` | Delete one stored PDF (its metadata and raw data files are deleted too), or the `.json` of a session without an invoice; `block` keeps later syncs from adding it again |
 | `POST /api/files/allow-deleted` | Undo `block` for all deleted invoices |
 | `POST /api/files/rescan` | Re-extract cost/currency and document type from stored PDFs (409 while a sync runs) |
 | `POST /api/auth/login/start` | Begin an interactive Tesla login; returns the URL to open |
@@ -317,6 +322,7 @@ Home Assistant icons) is generated from one SVG template — edit and re-run
 
 The layout is deliberately small: [app/api.py](app/api.py) (Tesla API client + auth),
 [app/downloader.py](app/downloader.py) (invoice download + PDF cost extraction),
+[app/last_charge.py](app/last_charge.py) (the last charge as the car reports it),
 [app/server.py](app/server.py) (FastAPI backend), [app/access.py](app/access.py) (who may
 connect), [app/alerts.py](app/alerts.py) (failure notifications), [app/entities.py](app/entities.py)
 (Home Assistant sensors), [app/diagnostics.py](app/diagnostics.py) (checks of the debug mode), [app/emailer.py](app/emailer.py)

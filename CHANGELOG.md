@@ -1,4 +1,28 @@
 <!-- https://developers.home-assistant.io/docs/apps/presentation#keeping-a-changelog -->
+## 2026.12.8
+
+New: charging sessions without an invoice.
+
+- **If someone else pays for your charging**, e.g. your company through Tesla's
+  fleet billing, neither the sessions nor the invoices are in your Tesla account.
+  The car still knows what its last paid charge cost and shows it on its charging
+  screen. The app now saves that: date, cost and price per kWh. The energy is
+  estimated from these ("≈"), and there is no location. Tesla only passes on the
+  *last* charge, so the list starts with that one and grows with each new one.
+- **Free sessions** are listed as well, with location and energy. So are sessions
+  whose invoice is not there yet.
+- As soon as Tesla has an invoice for such a session, it is downloaded and takes
+  the entry's place. Until then the list says "No invoice" or "Free". These
+  entries are never emailed.
+- New Home Assistant sensor `sensor.tesla_invoices_last_charge_cost`.
+- The CSV export has a new last column `note`, which says why there is no invoice.
+- The energy and cost totals include these sessions, so they may be higher than
+  before. The number of invoices does not.
+- There is nothing to do: the first start after the update runs one full sync in
+  the background, which also fetches older free sessions.
+- Debug mode: "Check the last charge" shows whether your car reports its last
+  paid charge.
+
 ## 2026.12.7
 
 New: invoices of the FSD subscription (in Europe: TAD, Tesla Assisted Driving).
